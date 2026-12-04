@@ -6,6 +6,7 @@ from dataclasses import replace
 
 import httpx
 import pytest
+from loguru import logger
 
 from ai_consultant_bot.ai_core.responses import ResponseComposer
 from ai_consultant_bot.config import Settings, load_settings
@@ -250,3 +251,197 @@ def test_model_test_file_setting_is_explicit_and_can_be_cleared(tmp_path) -> Non
         load_settings(path, environ={"AI_CONSULTANT_MODEL_TEST_ENV_FILE": ""}).model_test_env_file
         is None
     )
+
+
+@pytest.mark.parametrize("kind", ["legacy", "answer", "clarification", "insufficient_information"])
+def test_test_chat_trace_is_request_local_and_does_not_expose_payloads(tmp_path, kind) -> None:
+    settings = sandbox_settings(tmp_path, openrouter_api_key="private-key-marker")
+    settings.knowledge_base_path.mkdir()
+    (settings.knowledge_base_path / "service.md").write_text(
+        "## Доставка\nДоставка: private-knowledge-marker.\n"
+        "## Оплата\nОплата доставки: другой фрагмент.",
+        encoding="utf-8",
+    )
+    selected_sources = []
+
+    def handler(request):
+        if kind == "legacy":
+            return completion("private-reply-marker")
+        body = json.loads(request.content)
+        evidence = json.loads(body["messages"][1]["content"])["evidence"]
+        assert len(evidence) > 1
+        selected_sources.append(evidence[0])
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "reply": "private-reply-marker",
+                                    "kind": kind,
+                                    "evidence_ids": [evidence[0]["evidence_id"]]
+                                    if kind == "answer"
+                                    else [],
+                                }
+                            )
+                        },
+                    }
+                ]
+            },
+        )
+
+    app = create_app(settings, transport=httpx.MockTransport(handler))
+    traces, records = [], []
+
+    async def run():
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app),
+                base_url="http://testserver",
+                headers={"Authorization": "Bearer synthetic-admin"},
+            ) as client:
+                await client.put(
+                    "/admin/settings", json={"support_system_prompt": "private-prompt-marker"}
+                )
+                state = empty_test_state()
+                state["lead"]["city"] = "private-lead-marker"
+                for _ in range(2):
+                    response = await client.post(
+                        "/admin/test-chat/reply",
+                        json={
+                            "text": "private-message-marker "
+                            + ("Нужен диван" if kind == "legacy" else "Доставка"),
+                            "state": state,
+                        },
+                    )
+                    assert response.status_code == 200
+                    body = response.json()
+                    traces.append(body["trace"])
+                    state = body["state"]
+                    assert "trace" not in state
+                    assert all(set(item) == {"direction", "text"} for item in state["history"])
+
+    sink = logger.add(lambda message: records.append(message.record))
+    try:
+        asyncio.run(run())
+    finally:
+        logger.remove(sink)
+    assert traces[0]["request_id"] != traces[1]["request_id"]
+    expected_status = {
+        "legacy": "success",
+        "answer": "success",
+        "clarification": "needs_clarification",
+        "insufficient_information": "insufficient_evidence",
+    }[kind]
+    for trace in traces:
+        assert trace["status"] == expected_status
+        agents = ["legacy_consultation"] if kind == "legacy" else ["knowledge", "support"]
+        assert trace["workflow_id"] == (
+            "legacy_consultation" if kind == "legacy" else "knowledge_support"
+        )
+        assert [step["stage"] for step in trace["steps"]] == [
+            "routing",
+            *agents,
+            "composition",
+            "validation",
+        ]
+        assert trace["steps"][-3]["status"] == expected_status
+        if kind == "answer":
+            assert trace["sources"] == [
+                {
+                    "source": selected_sources[0]["source"],
+                    "evidence_id": selected_sources[0]["evidence_id"],
+                }
+            ]
+        else:
+            assert trace["sources"] == []
+        assert trace["context_sources"] == (["service.md"] if kind == "legacy" else [])
+        events = [
+            record for record in records if record["extra"].get("request_id") == trace["request_id"]
+        ]
+        assert [(event["extra"]["stage"], event["extra"]["status"]) for event in events] == [
+            ("request", "started"),
+            ("routing", "started"),
+            ("routing", "success"),
+            *[
+                (stage, status)
+                for stage in agents
+                for status in ("started", expected_status if stage == agents[-1] else "success")
+            ],
+            ("composition", "started"),
+            ("composition", "success"),
+            ("validation", "started"),
+            ("validation", "success"),
+            ("request", expected_status),
+        ]
+        assert all(trace["request_id"] in event["message"] for event in events)
+        assert all(event["exception"] is None for event in events)
+    diagnostic_output = json.dumps(traces) + str(
+        [(record["message"], record["extra"]) for record in records]
+    )
+    for marker in ("message", "reply", "prompt", "knowledge", "lead", "key"):
+        assert f"private-{marker}-marker" not in diagnostic_output
+
+
+@pytest.mark.parametrize("failure", ["provider", "format", "validator"])
+def test_failed_test_chat_logs_request_and_stages_without_unvalidated_text(
+    tmp_path, monkeypatch, failure
+) -> None:
+    settings = sandbox_settings(tmp_path, openrouter_api_key="synthetic-key")
+    if failure == "validator":
+        original = ResponseComposer.compose
+        monkeypatch.setattr(
+            ResponseComposer,
+            "compose",
+            lambda self, steps: replace(original(self, steps), text="private-invalid-text"),
+        )
+
+    def handler(request):
+        if failure == "provider":
+            return httpx.Response(503, text="private-provider-body")
+        if failure == "format":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"finish_reason": "stop", "message": {"content": "private-malformed-reply"}}
+                    ]
+                },
+            )
+        return completion("private-reply-text")
+
+    app = create_app(settings, transport=httpx.MockTransport(handler))
+    records = []
+
+    async def run():
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://testserver"
+            ) as client:
+                response = await client.post(
+                    "/admin/test-chat/reply",
+                    headers={"Authorization": "Bearer synthetic-admin"},
+                    json={"text": "private-client-text", "state": empty_test_state()},
+                )
+                assert response.status_code == 409 and "reply" not in response.json()
+                assert "trace" not in response.json()
+
+    sink = logger.add(lambda message: records.append(message.record))
+    try:
+        asyncio.run(run())
+    finally:
+        logger.remove(sink)
+    events = [record["extra"] for record in records if "request_id" in record["extra"]]
+    assert len({event["request_id"] for event in events}) == 1
+    assert events[-1]["stage"] == "request" and events[-1]["status"] == "failed"
+    assert any(event["stage"] == "validation" and event["status"] == "failed" for event in events)
+    if failure != "validator":
+        assert any(
+            event["stage"] == "legacy_consultation" and event["status"] == "failed"
+            for event in events
+        )
+    assert "private-" not in str([(record["message"], record["extra"]) for record in records])
+    assert all(record["exception"] is None for record in records)

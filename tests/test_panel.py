@@ -247,6 +247,69 @@ def test_test_chat_backend_failure_keeps_draft_and_dialogue(
     assert app.session_state["test_chat_state"]["history"] == []
 
 
+def test_agent_diagnostics_belong_to_each_reply_and_clear_with_test_chat(
+    backend: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from copy import deepcopy
+
+    calls = []
+
+    def reply_request(settings, method, path, payload):
+        calls.append(deepcopy(payload))
+        index = len(calls)
+        state = deepcopy(payload["state"])
+        state["history"] += [
+            {"direction": "incoming", "text": payload["text"]},
+            {"direction": "outgoing", "text": f"Ответ {index}"},
+        ]
+        return {
+            "reply": f"Ответ {index}",
+            "state": state,
+            "model": "selected/model",
+            "trace": {
+                "request_id": f"request-{index}",
+                "workflow_id": "knowledge_support" if index == 1 else "legacy_consultation",
+                "status": "success",
+                "steps": [
+                    {
+                        "stage": "support" if index == 1 else "legacy_consultation",
+                        "status": "success",
+                    }
+                ],
+                "sources": [{"source": "service.md", "evidence_id": "evidence-1"}]
+                if index == 1
+                else [],
+                "context_sources": [] if index == 1 else ["catalog.md"],
+            },
+        }
+
+    monkeypatch.setattr("ai_consultant_bot.model_sandbox_panel.admin_request", reply_request)
+    app = panel()
+    app.button(key="test_chat_tab").click().run()
+    for text in ("Условия доставки?", "Нужен диван"):
+        app.text_area[0].set_value(text)
+        button(app, "Отправить сообщение").click().run()
+    assert not app.exception and len(app.chat_message) == 4
+    assert [item.label for item in app.expander] == ["Работа агентов"] * 2
+    assert all(not item.proto.expanded for item in app.expander)
+    first = " ".join(item.value for item in app.chat_message[1].text)
+    second = " ".join(item.value for item in app.chat_message[3].text)
+    assert "request-1" in first and "request-2" not in first
+    assert "knowledge_support" in first and "service.md · evidence-1" in first
+    assert "request-2" in second and "request-1" not in second
+    assert "legacy_consultation" in second and "catalog.md" in second
+    assert any("не отмечает использованные" in item.value for item in app.chat_message[3].caption)
+    assert "trace" not in calls[1]["state"]
+    app.run()
+    assert len(calls) == 2 and len(app.expander) == 2
+    app.button(key="chat_tab_1").click().run()
+    assert not any(item.label == "Работа агентов" for item in app.expander)
+    app.button(key="test_chat_tab").click().run()
+    assert len(app.expander) == 2
+    app.button(key="test_chat_reset").click().run()
+    assert not app.chat_message and not app.expander
+
+
 def test_test_chat_is_present_in_production_and_old_section_migrates(
     backend: SimpleNamespace,
 ) -> None:

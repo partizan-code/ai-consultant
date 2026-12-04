@@ -15,6 +15,48 @@ from ai_consultant_bot.panel_client import PanelError, admin_request
 from ai_consultant_bot.storage import Lead
 
 TEST_CHAT_ID = "test"
+AGENT_STAGE_LABELS = {
+    "routing": "Выбор маршрута (Router)",
+    "knowledge": "Поиск источников (Knowledge)",
+    "support": "Ответ по источникам (Support)",
+    "legacy_consultation": "Консультация (Legacy)",
+    "composition": "Сборка ответа (Composer)",
+    "validation": "Проверка ответа (Validator)",
+}
+AGENT_STATUS_LABELS = {
+    "success": "Успешно",
+    "needs_clarification": "Нужно уточнение",
+    "insufficient_evidence": "Недостаточно данных",
+    "failed": "Ошибка",
+}
+
+
+def show_agent_work(trace: dict | None) -> None:
+    with st.expander("Работа агентов", expanded=False):
+        if trace is None:
+            st.caption("Диагностика недоступна для этого ответа.")
+            return
+        st.text("ID запроса: " + trace["request_id"])
+        st.text("Маршрут: " + trace["workflow_id"])
+        st.text("Итог: " + AGENT_STATUS_LABELS.get(trace["status"], trace["status"]))
+        for index, step in enumerate(trace["steps"], start=1):
+            label = AGENT_STAGE_LABELS.get(step["stage"], step["stage"])
+            status = AGENT_STATUS_LABELS.get(step["status"], step["status"])
+            st.text(f"{index}. {label} — {status}")
+        st.caption("Использованные источники")
+        for source in trace["sources"]:
+            st.text(f"{source['source']} · {source['evidence_id']}")
+        if trace["workflow_id"] == "legacy_consultation":
+            st.caption(
+                "Legacy не отмечает использованные фрагменты. "
+                "Документы, переданные в контекст консультации:"
+            )
+            for source in trace["context_sources"]:
+                st.text(source)
+            if not trace["context_sources"]:
+                st.text("Документы не передавались.")
+        elif not trace["sources"]:
+            st.text("Ответ без ссылок на источники.")
 
 
 def empty_test_state() -> dict:
@@ -138,6 +180,7 @@ def show_test_chat(
                     {
                         "direction": "outgoing",
                         "text": result["reply"],
+                        "trace": result.get("trace"),
                         "occurred_at": datetime.now(UTC).isoformat(),
                         "imported": False,
                     },

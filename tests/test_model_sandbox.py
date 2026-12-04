@@ -7,6 +7,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from loguru import logger
 
 from ai_consultant_bot import model_sandbox
 from ai_consultant_bot.ai_core.responses import ResponseComposer
@@ -146,8 +147,18 @@ def test_core_failure_does_not_change_restored_state(tmp_path, monkeypatch, canc
         async def complete(self, messages, *, model):
             return '{"reply":"Ответ.","lead":{"city":{"clear":"Забудьте город"}}}'
 
-    with pytest.raises(asyncio.CancelledError if cancelled else APIError):
-        asyncio.run(dialogue.reply("Забудьте город", Client()))
+    records = []
+    sink = logger.add(lambda message: records.append(message.record))
+    try:
+        with pytest.raises(asyncio.CancelledError if cancelled else APIError):
+            asyncio.run(dialogue.reply("Забудьте город", Client()))
+    finally:
+        logger.remove(sink)
+    events = [record["extra"] for record in records]
+    assert events[-1]["stage"] == "request"
+    assert events[-1]["status"] == ("cancelled" if cancelled else "failed")
+    assert events[-2]["stage"] == ("composition" if cancelled else "validation")
+    assert "Забудьте город" not in str(records)
     assert dialogue.state() == before
     assert not settings.database_path.exists()
 

@@ -12,6 +12,7 @@ from uuid import uuid4
 from dotenv import dotenv_values
 from loguru import logger
 
+from ai_consultant_bot.ai_core.contracts import OrchestrationResult
 from ai_consultant_bot.ai_core.legacy import build_legacy_request
 from ai_consultant_bot.ai_core.support import DEFAULT_SUPPORT_SYSTEM_PROMPT, validate_support_prompt
 from ai_consultant_bot.ai_core.text_workflow import create_text_orchestrator
@@ -136,6 +137,10 @@ class ModelDialogue:
         }
 
     async def reply(self, text: str, client: OpenRouterClient) -> str:
+        return (await self.reply_result(text, client)).text
+
+    async def reply_result(self, text: str, client: OpenRouterClient) -> OrchestrationResult:
+        """Return validated workflow metadata along with the reply, without storing it in history."""
         text = text.strip()
         if not text or len(text) > self.settings.history_context_chars:
             raise ValueError("Message is empty or exceeds the context limit")
@@ -182,7 +187,7 @@ class ModelDialogue:
         self.payment_options_mentioned |= any(
             word in result.text.casefold() for word in ("рассроч", "кредит", "частями")
         )
-        return result.text
+        return result
 
 
 async def run_dialogue(settings: Settings, messages: list[str]) -> None:
