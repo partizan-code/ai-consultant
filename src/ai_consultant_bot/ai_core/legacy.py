@@ -11,6 +11,7 @@ from ai_consultant_bot.ai_core.contracts import (
     BusinessContext,
     ClientState,
     HistoryMessage,
+    LegacyConsultationOutput,
     PostField,
     RequestMetadata,
 )
@@ -38,11 +39,15 @@ def build_legacy_request(
     dialogue_state: Mapping[str, bool] | None = None,
     request_id: str | None = None,
     session_id: str | None = None,
+    conversation_id: str | None = None,
+    session_generation: int = 0,
 ) -> AgentRequest:
     messages = tuple(HistoryMessage(item["direction"], item["text"]) for item in history)
     return AgentRequest(
         request_id=request_id or uuid4().hex,
         session_id=session_id,
+        conversation_id=conversation_id,
+        session_generation=session_generation,
         message=next(
             (item.text for item in reversed(messages) if item.direction == "incoming"), ""
         ),
@@ -91,8 +96,7 @@ class LegacyConsultationAgent:
             )
         return AgentResult(
             AgentStatus.SUCCESS,
-            draft=consultation.reply,
-            consultation=consultation,
+            output=LegacyConsultationOutput(consultation),
             completion_received=True,
         )
 

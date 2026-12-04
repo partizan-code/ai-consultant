@@ -1,16 +1,23 @@
 """Deterministic composition and a final gate before any persistence or sending."""
 
 from dataclasses import fields
+from typing import NoReturn
 
 from ai_consultant_bot.ai_core.contracts import (
     AgentResult,
     AgentStatus,
     ComposedResponse,
+    KnowledgeOutput,
+    LegacyConsultationOutput,
+    StepResult,
+    SupportKind,
+    SupportOutput,
     valid_result,
+    valid_step_result,
 )
+from ai_consultant_bot.ai_core.routing import KNOWLEDGE, LEGACY_CONSULTATION, SUPPORT
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
-from ai_consultant_bot.consultation import Consultation
 from ai_consultant_bot.storage import Lead
 
 
@@ -29,13 +36,29 @@ class OrchestrationError(APIError):
 
 
 class ResponseComposer:
-    def compose(self, result: AgentResult) -> ComposedResponse:
+    def compose(self, results: tuple[StepResult, ...] | AgentResult) -> ComposedResponse:
+        # A single result remains useful for callers checking the legacy adapter.
+        steps = (
+            (StepResult(LEGACY_CONSULTATION, results),)
+            if isinstance(results, AgentResult)
+            else results
+        )
+        result = steps[-1].result
+        evidence = tuple(
+            evidence
+            for step in steps
+            if isinstance(step.result.output, KnowledgeOutput)
+            for evidence in step.result.output.evidence
+        )
         return ComposedResponse(
             result.status,
             result.draft,
             result.consultation,
             result.error,
-            result.completion_received,
+            any(step.result.completion_received for step in steps),
+            result.output,
+            steps,
+            evidence,
         )
 
 
@@ -44,12 +67,11 @@ class ResponseValidator:
         self._reply_max_chars = settings.consultation_reply_max_chars
         self._lead_field_max_chars = settings.lead_field_max_chars
 
-    def validate(self, response: ComposedResponse) -> Consultation:
+    def validate(self, response: ComposedResponse) -> LegacyConsultationOutput | SupportOutput:
         if not isinstance(response, ComposedResponse) or not valid_result(
             AgentResult(
                 response.status,
-                response.text,
-                response.consultation,
+                response.output,
                 response.error,
                 response.completion_received,
             )
@@ -61,7 +83,7 @@ class ResponseValidator:
                     isinstance(response, ComposedResponse) and response.completion_received is True
                 ),
             )
-        if response.status is not AgentStatus.SUCCESS:
+        if response.status is AgentStatus.FAILED:
             if response.error is not None:
                 error = response.error
                 raise OrchestrationError(
@@ -71,22 +93,55 @@ class ResponseValidator:
                     definitely_not_sent=error.definitely_not_sent,
                     completion_received=response.completion_received,
                 )
-            raise OrchestrationError(
-                "ai_core", "agent_not_successful", completion_received=response.completion_received
-            )
-        consultation = response.consultation
         if (
-            not response.text.strip()
+            not isinstance(response.steps, tuple)
+            or not response.steps
+            or not all(valid_step_result(step) for step in response.steps)
+            or response.steps[-1].result.output != response.output
+            or response.steps[-1].result.status != response.status
+            or response.completion_received
+            != any(step.result.completion_received for step in response.steps)
+            or any(step.result.status is AgentStatus.FAILED for step in response.steps)
+            or not isinstance(response.text, str)
+            or not response.text.strip()
             or len(response.text) > self._reply_max_chars
-            or any(
-                value is not None and (not value.strip() or len(value) > self._lead_field_max_chars)
-                for item in fields(Lead)
-                for value in (getattr(consultation.lead, item.name),)
-            )
         ):
-            raise OrchestrationError(
-                "ai_core",
-                "invalid_composed_response",
-                completion_received=response.completion_received,
-            )
-        return consultation
+            self._reject(response)
+        output = response.output
+        consultation = response.consultation
+        if isinstance(output, LegacyConsultationOutput):
+            if (
+                tuple(step.agent_id for step in response.steps) != (LEGACY_CONSULTATION,)
+                or consultation != output.consultation
+                or response.text != consultation.reply
+                or response.evidence
+                or any(
+                    value is not None
+                    and (not value.strip() or len(value) > self._lead_field_max_chars)
+                    for item in fields(Lead)
+                    for value in (getattr(consultation.lead, item.name),)
+                )
+            ):
+                self._reject(response)
+            return output
+        if not isinstance(output, SupportOutput):
+            self._reject(response)
+        if (
+            tuple(step.agent_id for step in response.steps) != (KNOWLEDGE, SUPPORT)
+            or not isinstance(response.steps[0].result.output, KnowledgeOutput)
+            or consultation is not None
+            or response.text != output.reply
+            or response.evidence != response.steps[0].result.output.evidence
+            or not set(output.evidence_ids) <= {item.evidence_id for item in response.evidence}
+            or (output.kind is SupportKind.ANSWER and not output.evidence_ids)
+        ):
+            self._reject(response)
+        return output
+
+    @staticmethod
+    def _reject(response: ComposedResponse) -> NoReturn:
+        raise OrchestrationError(
+            "ai_core",
+            "invalid_composed_response",
+            completion_received=response.completion_received,
+        )

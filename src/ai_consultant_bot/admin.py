@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import asdict
 from typing import Any
 
+from ai_consultant_bot.ai_core.support import DEFAULT_SUPPORT_SYSTEM_PROMPT, validate_support_prompt
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.storage import (
     conversation_chat_ids,
@@ -27,17 +29,35 @@ def read_settings(settings: Settings) -> dict[str, Any]:
     with open_database(settings.database_path, timeout=settings.database_timeout) as connection:
         return {
             "model": get_setting(connection, "model"),
+            "support_system_prompt": read_support_prompt(connection),
         }
 
 
-def update_settings(settings: Settings, model: str) -> dict[str, Any]:
-    model = model.strip()
-    if not model or len(model) > settings.model_max_chars or any(c.isspace() for c in model):
-        raise ValueError("Invalid model identifier")
+def read_support_prompt(connection: sqlite3.Connection) -> str:
+    try:
+        return get_setting(connection, "support_system_prompt")
+    except KeyError:
+        return DEFAULT_SUPPORT_SYSTEM_PROMPT
+
+
+def update_settings(
+    settings: Settings, model: str | None = None, support_system_prompt: str | None = None
+) -> dict[str, Any]:
+    values = {}
+    if model is not None:
+        model = model.strip()
+        if not model or len(model) > settings.model_max_chars or any(c.isspace() for c in model):
+            raise ValueError("Invalid model identifier")
+        values["model"] = model
+    if support_system_prompt is not None:
+        values["support_system_prompt"] = validate_support_prompt(support_system_prompt)
+    if not values:
+        raise ValueError("Settings are required")
     with open_database(settings.database_path, timeout=settings.database_timeout) as connection:
         with connection:
-            set_setting(connection, "model", model)
-    return {"model": model}
+            for key, value in values.items():
+                set_setting(connection, key, value)
+    return values
 
 
 def list_chats(settings: Settings, offset: int = 0) -> dict[str, Any]:

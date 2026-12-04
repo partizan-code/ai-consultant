@@ -166,7 +166,7 @@ def get_setting(connection: sqlite3.Connection, key: str) -> str:
 
 
 def set_setting(connection: sqlite3.Connection, key: str, value: str) -> None:
-    if key != "model":
+    if key not in {"model", "support_system_prompt"}:
         raise ValueError("Unsupported persistent setting")
     if not value.strip():
         raise ValueError("Invalid persistent setting value")
@@ -557,6 +557,8 @@ def load_consultation_context(
         if post
         else {},
         "model": get_setting(connection, "model"),
+        # Same grouping as the admin list and conversation_chat_ids(), no customer IDs.
+        "conversation_id": f"conversation:{member_ids[0]}",
         "dialogue_state": {
             "payment_options_mentioned": payment_options_mentioned(connection, job["chat_id"])
         },

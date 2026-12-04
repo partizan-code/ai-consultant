@@ -1,10 +1,11 @@
-"""Immutable request snapshots and typed specialist results for the legacy migration."""
+"""Immutable request snapshots and typed sequential specialist results."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from enum import StrEnum
+from math import isfinite
 from types import MappingProxyType
 from typing import Literal, Protocol
 
@@ -61,6 +62,9 @@ class AgentRequest:
     business: BusinessContext
     metadata: RequestMetadata
     session_id: str | None = None
+    conversation_id: str | None = None
+    session_generation: int = 0
+    previous_results: tuple[StepResult, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -74,13 +78,82 @@ class AgentError:
 
 
 @dataclass(frozen=True)
+class LegacyConsultationOutput:
+    consultation: Consultation
+
+
+@dataclass(frozen=True)
+class Evidence:
+    evidence_id: str
+    source: str
+    text: str
+    relevance: float
+
+
+@dataclass(frozen=True)
+class KnowledgeOutput:
+    evidence: tuple[Evidence, ...] = ()
+
+
+class SupportKind(StrEnum):
+    ANSWER = "answer"
+    CLARIFICATION = "clarification"
+    INSUFFICIENT_INFORMATION = "insufficient_information"
+
+
+SUPPORT_STATUSES = {
+    SupportKind.ANSWER: AgentStatus.SUCCESS,
+    SupportKind.CLARIFICATION: AgentStatus.NEEDS_CLARIFICATION,
+    SupportKind.INSUFFICIENT_INFORMATION: AgentStatus.INSUFFICIENT_EVIDENCE,
+}
+
+
+@dataclass(frozen=True)
+class SupportOutput:
+    reply: str
+    kind: SupportKind
+    evidence_ids: tuple[str, ...] = ()
+
+
+type AgentOutput = LegacyConsultationOutput | KnowledgeOutput | SupportOutput
+
+
+@dataclass(frozen=True)
 class AgentResult:
     status: AgentStatus
-    draft: str | None = None
-    consultation: Consultation | None = None
+    output: AgentOutput | None = None
     error: AgentError | None = None
     # Distinguish an HTTP failure from a rejected HTTP 200 completion for accounting.
     completion_received: bool = False
+
+    @property
+    def consultation(self) -> Consultation | None:
+        if isinstance(self.output, LegacyConsultationOutput):
+            return self.output.consultation
+        return None
+
+    @property
+    def draft(self) -> str | None:
+        if isinstance(self.output, SupportOutput):
+            return self.output.reply
+        return self.consultation.reply if self.consultation is not None else None
+
+
+@dataclass(frozen=True)
+class StepResult:
+    agent_id: str
+    result: AgentResult
+
+
+@dataclass(frozen=True)
+class WorkflowStep:
+    agent_id: str
+
+
+@dataclass(frozen=True)
+class WorkflowPlan:
+    workflow_id: str
+    steps: tuple[WorkflowStep, ...]
 
 
 @dataclass(frozen=True)
@@ -90,16 +163,38 @@ class ComposedResponse:
     consultation: Consultation | None
     error: AgentError | None
     completion_received: bool
+    output: AgentOutput | None = None
+    steps: tuple[StepResult, ...] = ()
+    evidence: tuple[Evidence, ...] = ()
 
 
 @dataclass(frozen=True)
 class OrchestrationResult:
-    """Only a successfully validated consultation may leave the orchestrator."""
+    """Only a validated customer reply may leave the orchestrator."""
 
     request_id: str
     agent_id: str
-    consultation: Consultation
+    output: LegacyConsultationOutput | SupportOutput
     completion_received: bool
+    steps: tuple[StepResult, ...] = ()
+    evidence: tuple[Evidence, ...] = ()
+    conversation_id: str | None = None
+    session_id: str | None = None
+    session_generation: int = 0
+
+    @property
+    def consultation(self) -> Consultation | None:
+        return (
+            self.output.consultation if isinstance(self.output, LegacyConsultationOutput) else None
+        )
+
+    @property
+    def text(self) -> str:
+        return (
+            self.output.reply
+            if isinstance(self.output, SupportOutput)
+            else self.output.consultation.reply
+        )
 
 
 class Agent(Protocol):
@@ -120,6 +215,11 @@ def valid_request(request: object) -> bool:
         isinstance(request.request_id, str)
         and bool(request.request_id.strip())
         and (request.session_id is None or isinstance(request.session_id, str))
+        and (request.conversation_id is None or isinstance(request.conversation_id, str))
+        and type(request.session_generation) is int
+        and request.session_generation >= 0
+        and isinstance(request.previous_results, tuple)
+        and all(valid_step_result(item) for item in request.previous_results)
         and isinstance(request.message, str)
         and isinstance(request.history, tuple)
         and all(
@@ -166,13 +266,53 @@ def valid_consultation(consultation: object) -> bool:
     )
 
 
+def valid_output(output: object) -> bool:
+    if isinstance(output, LegacyConsultationOutput):
+        return valid_consultation(output.consultation)
+    if isinstance(output, KnowledgeOutput):
+        return (
+            isinstance(output.evidence, tuple)
+            and all(
+                isinstance(item, Evidence)
+                and isinstance(item.evidence_id, str)
+                and bool(item.evidence_id.strip())
+                and isinstance(item.source, str)
+                and bool(item.source.strip())
+                and isinstance(item.text, str)
+                and bool(item.text.strip())
+                and type(item.relevance) in (float, int)
+                and isfinite(item.relevance)
+                and item.relevance > 0
+                for item in output.evidence
+            )
+            and len({item.evidence_id for item in output.evidence}) == len(output.evidence)
+        )
+    if isinstance(output, SupportOutput):
+        return (
+            isinstance(output.reply, str)
+            and isinstance(output.kind, SupportKind)
+            and isinstance(output.evidence_ids, tuple)
+            and all(isinstance(item, str) and bool(item.strip()) for item in output.evidence_ids)
+            and len(set(output.evidence_ids)) == len(output.evidence_ids)
+        )
+    return False
+
+
+def valid_step_result(step: object) -> bool:
+    return (
+        isinstance(step, StepResult)
+        and isinstance(step.agent_id, str)
+        and bool(step.agent_id.strip())
+        and valid_result(step.result)
+    )
+
+
 def valid_result(result: object) -> bool:
     if (
         not isinstance(result, AgentResult)
         or not isinstance(result.status, AgentStatus)
         or type(result.completion_received) is not bool
-        or (result.draft is not None and not isinstance(result.draft, str))
-        or (result.consultation is not None and not valid_consultation(result.consultation))
+        or (result.output is not None and not valid_output(result.output))
     ):
         return False
     if result.error is not None and (
@@ -191,10 +331,10 @@ def valid_result(result: object) -> bool:
         or type(result.error.definitely_not_sent) is not bool
     ):
         return False
-    if result.status is AgentStatus.SUCCESS:
-        return (
-            result.error is None
-            and result.consultation is not None
-            and result.draft == result.consultation.reply
-        )
-    return result.status is not AgentStatus.FAILED or result.error is not None
+    if result.status is AgentStatus.FAILED:
+        return result.error is not None and result.output is None
+    if result.error is not None or result.output is None:
+        return False
+    if isinstance(result.output, SupportOutput):
+        return result.status is SUPPORT_STATUSES[result.output.kind]
+    return result.status is AgentStatus.SUCCESS

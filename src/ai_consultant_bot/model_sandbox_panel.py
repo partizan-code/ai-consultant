@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
+from uuid import uuid4
 
 import streamlit as st
 from streamlit.delta_generator import DeltaGenerator
@@ -17,13 +18,25 @@ TEST_CHAT_ID = "test"
 
 
 def empty_test_state() -> dict:
-    return {"history": [], "lead": asdict(Lead()), "payment_options_mentioned": False}
+    return {
+        "history": [],
+        "lead": asdict(Lead()),
+        "payment_options_mentioned": False,
+        "conversation_id": uuid4().hex,
+        "session_id": uuid4().hex,
+        "session_generation": 0,
+    }
 
 
 def reset_test_chat() -> None:
     # Change the editor/form identity too, so a previous submission cannot replay.
     st.session_state["test_chat_revision"] = st.session_state.get("test_chat_revision", 0) + 1
-    st.session_state["test_chat_state"] = empty_test_state()
+    state = empty_test_state()
+    previous = st.session_state.get("test_chat_state")
+    if previous is not None:
+        state["conversation_id"] = previous.get("conversation_id", state["conversation_id"])
+        state["session_generation"] = previous.get("session_generation", 0) + 1
+    st.session_state["test_chat_state"] = state
     st.session_state["test_chat_messages"] = []
     st.session_state.pop("test_chat_model", None)
 
@@ -113,7 +126,12 @@ def show_test_chat(
                     pending_message.empty()
                     st.error(str(error))
                     return
-                if st.session_state["test_chat_revision"] != revision:
+                if (
+                    st.session_state["test_chat_revision"] != revision
+                    or result["state"]["session_id"] != state["session_id"]
+                    or result["state"]["conversation_id"] != state["conversation_id"]
+                    or result["state"]["session_generation"] != state["session_generation"]
+                ):
                     return
                 additions = [
                     incoming,

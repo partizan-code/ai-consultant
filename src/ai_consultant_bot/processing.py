@@ -71,9 +71,15 @@ async def generate_consultation(
     *,
     request_id: str | None = None,
     session_id: str | None = None,
+    session_generation: int = 0,
 ) -> Consultation:
     request = build_legacy_request(
-        **context, knowledge=knowledge.documents, request_id=request_id, session_id=session_id
+        **context,
+        knowledge=knowledge.documents,
+        request_id=request_id,
+        session_id=session_id
+        or (f"legacy:{context['conversation_id']}" if context.get("conversation_id") else None),
+        session_generation=session_generation,
     )
     started = monotonic()
     error_code, status_code = None, None
@@ -101,6 +107,8 @@ async def generate_consultation(
                     error_code=error_code,
                     status_code=status_code,
                 )
+    # This factory always uses LegacyAgentRouter, independently of message intent.
+    assert result.consultation is not None
     return result.consultation
 
 
@@ -151,9 +159,7 @@ async def generate_suggestion(
     chat_id: int,
 ) -> str:
     context = await run_in_threadpool(read_suggestion_context, settings, chat_id)
-    result = await generate_consultation(
-        settings, knowledge, openrouter, context, session_id=f"chat:{chat_id}"
-    )
+    result = await generate_consultation(settings, knowledge, openrouter, context)
     await run_in_threadpool(save_suggestion_lead, settings, chat_id, context, result)
     return result.reply
 
@@ -181,7 +187,7 @@ async def process_next_job(
             openrouter,
             context,
             request_id=f"consultation:{job['id']}:{job['generation']}",
-            session_id=f"chat:{job['chat_id']}",
+            session_generation=job["generation"],
         )
         with open_database(settings.database_path, timeout=settings.database_timeout) as connection:
             with connection:

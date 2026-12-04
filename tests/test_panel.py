@@ -207,12 +207,17 @@ def test_test_chat_reset_clears_draft_history_lead_and_does_not_replay(
     app.button(key="chat_tab_1").click().run()
     app.button(key="test_chat_tab").click().run()
     assert len(app.chat_message) == 2
+    previous_session = dict(app.session_state["test_chat_state"])
     app.text_area[0].set_value("Не отправлять").run()
     app.button(key="test_chat_reset").click().run()
     app.run()
     assert not app.exception and not app.chat_message and app.text_area[0].value == ""
     assert all(value is None for value in app.session_state["test_chat_state"]["lead"].values())
     assert not app.session_state["test_chat_state"]["payment_options_mentioned"]
+    reset_state = app.session_state["test_chat_state"]
+    assert reset_state["conversation_id"] == previous_session["conversation_id"]
+    assert reset_state["session_id"] != previous_session["session_id"]
+    assert reset_state["session_generation"] == previous_session["session_generation"] + 1
     app.button(key="test_chat_reset").click().run()
     assert len(requests) == 1
     app.text_area[0].set_value("Гомель")
@@ -265,8 +270,12 @@ def test_panel_settings_status_and_reload(backend: SimpleNamespace) -> None:
     assert not app.exception
     app.radio(key="panel_section").set_value("Настройки").run()
     app.text_input[0].set_value("new/model")
+    app.text_area(key="settings_support_system_prompt").set_value("Новая инструкция Support.")
     button(app, "Сохранить настройки").click().run()
-    assert backend.settings == {"model": "new/model"}
+    assert backend.settings == {
+        "model": "new/model",
+        "support_system_prompt": "Новая инструкция Support.",
+    }
     button(app, "Обновить базу знаний").click().run()
     assert any("документов — 2" in item.value for item in app.success)
     app.radio(key="panel_section").set_value("Состояние").run()
@@ -1126,6 +1135,7 @@ def test_timer_keeps_settings_edits_and_shows_current_saved_values(
     app = panel()
     app.radio(key="panel_section").set_value("Настройки").run()
     app.session_state["settings_model"] = "unsaved/model"
+    app.session_state["settings_support_system_prompt"] = "Несохранённая инструкция"
     app.run()
     backend.settings = {"model": "external/model"}
     backend.calls.clear()
@@ -1133,6 +1143,7 @@ def test_timer_keeps_settings_edits_and_shows_current_saved_values(
     app.run()
     assert not app.exception
     assert app.session_state["settings_model"] == "unsaved/model"
+    assert app.session_state["settings_support_system_prompt"] == "Несохранённая инструкция"
     assert any("external/model" in item.value for item in app.caption)
     assert backend.calls == [("GET", "settings", None)]
 

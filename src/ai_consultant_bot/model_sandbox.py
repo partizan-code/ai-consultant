@@ -7,11 +7,14 @@ import asyncio
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
+from uuid import uuid4
 
 from dotenv import dotenv_values
 from loguru import logger
 
-from ai_consultant_bot.ai_core.legacy import build_legacy_request, create_orchestrator
+from ai_consultant_bot.ai_core.legacy import build_legacy_request
+from ai_consultant_bot.ai_core.support import DEFAULT_SUPPORT_SYSTEM_PROMPT, validate_support_prompt
+from ai_consultant_bot.ai_core.text_workflow import create_text_orchestrator
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.knowledge import KnowledgeBase, KnowledgeDocument
@@ -42,9 +45,17 @@ def load_model_settings(path: Path, *, model: str | None = None) -> Settings:
 
 class ModelDialogue:
     def __init__(
-        self, settings: Settings, *, knowledge: Sequence[KnowledgeDocument] | None = None
+        self,
+        settings: Settings,
+        *,
+        knowledge: Sequence[KnowledgeDocument] | None = None,
+        support_system_prompt: str = DEFAULT_SUPPORT_SYSTEM_PROMPT,
     ) -> None:
         self.settings = settings
+        self.support_system_prompt = validate_support_prompt(support_system_prompt)
+        self.conversation_id = uuid4().hex
+        self.session_id = uuid4().hex
+        self.session_generation = 0
         self.knowledge = KnowledgeBase(settings)
         if knowledge is None:
             self.knowledge.reload()
@@ -54,12 +65,22 @@ class ModelDialogue:
         self.lead = Lead()
         self.payment_options_mentioned = False
 
+    def reset(self) -> None:
+        self.session_id = uuid4().hex
+        self.session_generation += 1
+        self.history = []
+        self.lead = Lead()
+        self.payment_options_mentioned = False
+
     def restore(self, state: object) -> None:
         """Restore bounded, plain session data without loading any client records."""
         if not isinstance(state, dict) or set(state) != {
             "history",
             "lead",
             "payment_options_mentioned",
+            "conversation_id",
+            "session_id",
+            "session_generation",
         }:
             raise ValueError("Invalid test dialogue state")
         history, lead = state["history"], state["lead"]
@@ -69,6 +90,14 @@ class ModelDialogue:
             or not isinstance(lead, dict)
             or set(lead) != set(asdict(Lead()))
             or type(state["payment_options_mentioned"]) is not bool
+            or type(state["session_generation"]) is not int
+            or state["session_generation"] < 0
+            or any(
+                not isinstance(state[key], str)
+                or len(state[key]) != 32
+                or any(char not in "0123456789abcdef" for char in state[key])
+                for key in ("conversation_id", "session_id")
+            )
         ):
             raise ValueError("Invalid test dialogue state")
         total = 0
@@ -92,18 +121,25 @@ class ModelDialogue:
         self.history = [dict(item) for item in history]
         self.lead = Lead(**lead)
         self.payment_options_mentioned = state["payment_options_mentioned"]
+        self.conversation_id = state["conversation_id"]
+        self.session_id = state["session_id"]
+        self.session_generation = state["session_generation"]
 
     def state(self) -> dict:
         return {
             "history": [dict(item) for item in self.history],
             "lead": asdict(self.lead),
             "payment_options_mentioned": self.payment_options_mentioned,
+            "conversation_id": self.conversation_id,
+            "session_id": self.session_id,
+            "session_generation": self.session_generation,
         }
 
     async def reply(self, text: str, client: OpenRouterClient) -> str:
         text = text.strip()
         if not text or len(text) > self.settings.history_context_chars:
             raise ValueError("Message is empty or exceeds the context limit")
+        before = self.state()
         history = [*self.history, {"direction": "incoming", "text": text}]
         remaining = self.settings.history_context_chars
         context: list[dict[str, str]] = []
@@ -121,19 +157,32 @@ class ModelDialogue:
             knowledge=self.knowledge.documents,
             dialogue_state={"payment_options_mentioned": self.payment_options_mentioned},
             model=self.settings.default_model,
+            conversation_id=self.conversation_id,
+            session_id=self.session_id,
+            session_generation=self.session_generation,
         )
-        result = (await create_orchestrator(self.settings, client).run(request)).consultation
-        fields = asdict(self.lead)
-        fields.update(
-            {key: value for key, value in asdict(result.lead).items() if value is not None}
-        )
-        fields.update({key: None for key in result.cleared_fields})
-        self.lead = Lead(**fields)
-        self.history = [*context, {"direction": "outgoing", "text": result.reply}]
+        result = await create_text_orchestrator(
+            self.settings, client, self.support_system_prompt
+        ).run(request)
+        if self.state() != before:
+            raise APIError("ai_core", "test_dialogue_superseded")
+        if result.consultation is not None:
+            consultation = result.consultation
+            fields = asdict(self.lead)
+            fields.update(
+                {
+                    key: value
+                    for key, value in asdict(consultation.lead).items()
+                    if value is not None
+                }
+            )
+            fields.update({key: None for key in consultation.cleared_fields})
+            self.lead = Lead(**fields)
+        self.history = [*context, {"direction": "outgoing", "text": result.text}]
         self.payment_options_mentioned |= any(
-            word in result.reply.casefold() for word in ("рассроч", "кредит", "частями")
+            word in result.text.casefold() for word in ("рассроч", "кредит", "частями")
         )
-        return result.reply
+        return result.text
 
 
 async def run_dialogue(settings: Settings, messages: list[str]) -> None:

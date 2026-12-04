@@ -16,7 +16,10 @@ from ai_consultant_bot.ai_core.contracts import (
     BusinessContext,
     ClientState,
     HistoryMessage,
+    LegacyConsultationOutput,
     RequestMetadata,
+    WorkflowPlan,
+    WorkflowStep,
     valid_request,
     valid_result,
 )
@@ -57,7 +60,9 @@ def request_data() -> AgentRequest:
 
 
 def successful(text: str = "Ответ.", lead: Lead | None = None, cleared=()) -> AgentResult:
-    return AgentResult(AgentStatus.SUCCESS, text, Consultation(text, lead or Lead(), cleared))
+    return AgentResult(
+        AgentStatus.SUCCESS, LegacyConsultationOutput(Consultation(text, lead or Lead(), cleared))
+    )
 
 
 def runtime_with(agent) -> AgentRuntime:
@@ -140,20 +145,20 @@ def test_registry_rejects_duplicate_and_unknown_ids() -> None:
     [
         None,
         {"status": "success"},
-        AgentResult("success", "Ответ.", Consultation("Ответ.", Lead())),
+        AgentResult("success", LegacyConsultationOutput(Consultation("Ответ.", Lead()))),
         AgentResult(AgentStatus.SUCCESS),
         AgentResult(AgentStatus.FAILED),
         AgentResult(AgentStatus.FAILED, error=AgentError("service", "code", True)),
         AgentResult(AgentStatus.FAILED, error=AgentError("service", "code", 999)),
         AgentResult(AgentStatus.FAILED, error="private-error"),
         replace(successful(), completion_received="true"),
-        AgentResult(AgentStatus.SUCCESS, 123, Consultation(123, Lead())),
+        AgentResult(AgentStatus.SUCCESS, LegacyConsultationOutput(Consultation(123, Lead()))),
         successful(lead=Lead(city=15)),
         successful(cleared=("unknown",)),
         successful(cleared=("city", "city")),
         successful(cleared=(["city"],)),
         successful(lead=Lead(city="Минск"), cleared=("city",)),
-        replace(successful(), draft="Another reply"),
+        AgentResult(AgentStatus.SUCCESS, Consultation("Ответ.", Lead())),
         replace(successful(), error=AgentError("service", "code")),
     ],
 )
@@ -177,6 +182,14 @@ def test_runtime_returns_valid_result_and_sanitizes_exceptions(request_data) -> 
     result = asyncio.run(runtime.execute(LEGACY_CONSULTATION, request_data))
     assert result.error == AgentError("ai_core", "agent_execution_failed")
     assert "Private" not in repr(result)
+
+
+def test_invalid_payload_keeps_received_completion_for_accounting(request_data) -> None:
+    agent = AsyncMock()
+    agent.execute.return_value = AgentResult(AgentStatus.SUCCESS, {}, completion_received=True)
+    result = asyncio.run(runtime_with(agent).execute(LEGACY_CONSULTATION, request_data))
+    assert result.error.code == "invalid_agent_result"
+    assert result.completion_received
 
 
 def test_runtime_does_not_swallow_cancellation(request_data) -> None:
@@ -207,7 +220,7 @@ def test_orchestrator_passes_through_composer_and_validator(request_data) -> Non
     class Composer(ResponseComposer):
         def compose(self, result):
             calls.append("compose")
-            assert result is expected
+            assert result[0].result is expected
             response = super().compose(result)
             assert response.text == expected.draft
             assert response.consultation is expected.consultation
@@ -232,7 +245,7 @@ def test_orchestrator_passes_through_composer_and_validator(request_data) -> Non
 def test_unregistered_route_never_invokes_another_agent(request_data) -> None:
     class Router:
         def route(self, request):
-            return "unregistered"
+            return WorkflowPlan("unknown", (WorkflowStep("unregistered"),))
 
     agent = AsyncMock()
     core = MainOrchestrator(
@@ -254,14 +267,18 @@ def test_validator_rejects_unusable_reply(text) -> None:
     "status", [status for status in AgentStatus if status is not AgentStatus.SUCCESS]
 )
 def test_validator_never_releases_unsuccessful_result(status) -> None:
-    result = replace(successful(), status=status, error=AgentError("ai_core", "specialist_failed"))
-    with pytest.raises(APIError, match="specialist_failed"):
+    result = AgentResult(status, error=AgentError("ai_core", "specialist_failed"))
+    code = "specialist_failed" if status is AgentStatus.FAILED else "invalid_composed_response"
+    with pytest.raises(APIError, match=code):
         ResponseValidator(Settings()).validate(ResponseComposer().compose(result))
 
 
 def test_validator_enforces_configured_limits_and_required_state() -> None:
     validator = ResponseValidator(Settings(consultation_reply_max_chars=5, lead_field_max_chars=3))
-    assert validator.validate(ResponseComposer().compose(successful("12345"))).reply == "12345"
+    assert (
+        validator.validate(ResponseComposer().compose(successful("12345"))).consultation.reply
+        == "12345"
+    )
     for result in (
         successful("123456"),
         successful("Ок", Lead(city="1234")),

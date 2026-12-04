@@ -12,6 +12,10 @@ from uuid import uuid4
 import streamlit as st
 from streamlit.delta_generator import DeltaGenerator
 
+from ai_consultant_bot.ai_core.support import (
+    DEFAULT_SUPPORT_SYSTEM_PROMPT,
+    SUPPORT_PROMPT_MAX_CHARS,
+)
 from ai_consultant_bot.config import Settings, load_settings
 from ai_consultant_bot.model_sandbox_panel import TEST_CHAT_ID, show_test_chat
 from ai_consultant_bot.panel_client import PanelError, admin_request
@@ -670,8 +674,20 @@ def show_settings(settings: Settings) -> None:
             key="settings_model",
         )
         st.caption("Модель применяется к следующим заданиям. Активность задаётся в переписке.")
+        support_prompt = st.text_area(
+            "Инструкция Support Specialist",
+            value=data.get("support_system_prompt", DEFAULT_SUPPORT_SYSTEM_PROMPT),
+            max_chars=SUPPORT_PROMPT_MAX_CHARS,
+            height=260,
+            key="settings_support_system_prompt",
+        )
         if st.form_submit_button("Сохранить настройки"):
-            admin_request(settings, "PUT", "settings", {"model": model})
+            admin_request(
+                settings,
+                "PUT",
+                "settings",
+                {"model": model, "support_system_prompt": support_prompt},
+            )
             st.success("Настройки сохранены.")
     show_connector_settings(settings)
     if st.button("Обновить базу знаний"):

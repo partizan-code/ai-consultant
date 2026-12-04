@@ -1,0 +1,502 @@
+"""Sequential text specialists on synthetic documents and mocked HTTP only."""
+
+import asyncio
+import json
+from dataclasses import replace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from ai_consultant_bot.ai_core.contracts import (
+    AgentError,
+    AgentResult,
+    AgentStatus,
+    Evidence,
+    KnowledgeOutput,
+    StepResult,
+    SupportKind,
+    SupportOutput,
+    WorkflowPlan,
+    WorkflowStep,
+    valid_request,
+    valid_result,
+)
+from ai_consultant_bot.ai_core.knowledge import KnowledgeSpecialist, search_knowledge
+from ai_consultant_bot.ai_core.legacy import build_legacy_request, create_orchestrator
+from ai_consultant_bot.ai_core.orchestrator import MainOrchestrator
+from ai_consultant_bot.ai_core.registry import AgentRegistry
+from ai_consultant_bot.ai_core.responses import ResponseComposer, ResponseValidator
+from ai_consultant_bot.ai_core.routing import (
+    KNOWLEDGE,
+    LEGACY_CONSULTATION,
+    LEGACY_PLAN,
+    SUPPORT,
+    SUPPORT_PLAN,
+    TextWorkflowRouter,
+)
+from ai_consultant_bot.ai_core.runtime import AgentRuntime
+from ai_consultant_bot.ai_core.support import SupportSpecialist, parse_support
+from ai_consultant_bot.ai_core.text_workflow import create_text_orchestrator
+from ai_consultant_bot.api_http import APIError
+from ai_consultant_bot.config import Settings
+from ai_consultant_bot.knowledge import KnowledgeDocument
+from ai_consultant_bot.model_sandbox import ModelDialogue
+from ai_consultant_bot.openrouter import OpenRouterClient
+from ai_consultant_bot.storage import Lead
+
+DOCUMENTS = (
+    KnowledgeDocument("company.md", "## О компании\nКомпания основана в 2004 году.\n"),
+    KnowledgeDocument(
+        "service.md",
+        "## Доставка\nДоставка согласовывается отдельно.\n"
+        "## Гарантия\nГарантия определяется договором.\n"
+        "## Оплата\nУсловия оплаты согласовываются при оформлении.\n",
+    ),
+)
+
+
+def request_data(text="Какие условия доставки?", **overrides):
+    return build_legacy_request(
+        history=[{"direction": "incoming", "text": text}],
+        lead=Lead(city="Синтетический город"),
+        post={},
+        source_type="message",
+        model="chosen/model",
+        knowledge=DOCUMENTS,
+        conversation_id="conversation-1",
+        session_id="session-1",
+        **overrides,
+    )
+
+
+def support_json(evidence_ids=(), *, kind="answer", reply="Условия согласовываются отдельно."):
+    return json.dumps({"reply": reply, "kind": kind, "evidence_ids": list(evidence_ids)})
+
+
+def completion(content):
+    return httpx.Response(
+        200, json={"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
+    )
+
+
+@pytest.mark.parametrize("query", ["Какие условия доставки?", "ДОСТАВКОЙ", "delivery"])
+def test_search_ranks_service_and_preserves_original_source(query):
+    output = search_knowledge(query, DOCUMENTS)
+    assert output.evidence[0].source == "service.md"
+    assert "## Доставка" in output.evidence[0].text
+    assert "согласовывается отдельно" in output.evidence[0].text
+    assert output.evidence[0].relevance > 0
+    assert search_knowledge(query, DOCUMENTS) == output
+    assert len({item.evidence_id for item in output.evidence}) == len(output.evidence)
+
+
+def test_search_limits_large_markdown_and_does_not_transfer_all_documents():
+    documents = (
+        KnowledgeDocument("large.md", "## Доставка\n" + "Доставка по договору.\n" * 500),
+        KnowledgeDocument("other.md", "Секретный нерелевантный маркер"),
+    )
+    output = search_knowledge("доставка", documents, max_results=3, max_fragment_chars=120)
+    assert 1 <= len(output.evidence) <= 3
+    assert all(len(item.text) <= 120 and item.source == "large.md" for item in output.evidence)
+    assert all(item.text.startswith("## Доставка") for item in output.evidence)
+    assert sum(len(item.text) for item in output.evidence) <= 360
+    assert all(item.text != documents[0].text for item in output.evidence)
+
+
+@pytest.mark.parametrize("query", ["космодром", "", "как вы", "unknown-planet"])
+def test_no_knowledge_is_successful_and_empty(query):
+    request = replace(
+        request_data(query), business=replace(request_data().business, knowledge=DOCUMENTS)
+    )
+    result = asyncio.run(KnowledgeSpecialist().execute(request))
+    assert result.status is AgentStatus.SUCCESS
+    assert result.output == KnowledgeOutput()
+    assert not result.completion_received
+
+
+def test_search_ranks_phrase_and_heading_over_incidental_words():
+    documents = (
+        KnowledgeDocument("mention.md", "Можно обсудить оплату и график при оформлении."),
+        KnowledgeDocument("hours.md", "## Режим работы\nРежим работы: ежедневно 10–20."),
+    )
+    assert search_knowledge("режим работы", documents).evidence[0].source == "hours.md"
+
+
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        ("Где вы находитесь?", "address.md"),
+        ("Как к вам добраться?", "address.md"),
+        ("До скольки вы работаете?", "hours.md"),
+        ("Как ухаживать?", "care.md"),
+    ],
+)
+def test_search_understands_common_russian_service_wording(query, expected):
+    documents = (
+        KnowledgeDocument("address.md", "## Адрес\nГомель, улица Примерная."),
+        KnowledgeDocument("hours.md", "## Режим работы\nЕжедневно с 10 до 20."),
+        KnowledgeDocument("care.md", "## Уход\nУсловия ухода за мебелью."),
+    )
+    assert search_knowledge(query, documents).evidence[0].source == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Какие условия доставки?",
+        "Сколько стоит доставка дивана?",
+        "Как оплатить заказ?",
+        "Есть рассрочка?",
+        "Что с гарантией?",
+        "Ваш адрес?",
+        "Где вы находитесь?",
+        "Какой режим работы?",
+        "До скольки вы работаете?",
+        "Как ухаживать за диваном?",
+        "Расскажите о компании",
+        "What are your opening hours?",
+        "What is the warranty?",
+    ],
+)
+def test_explicit_service_routes_to_knowledge_support(text):
+    assert TextWorkflowRouter().route(request_data(text)) == SUPPORT_PLAN
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Здравствуйте",
+        "Нужен диван",
+        "Сколько стоит диван?",
+        "Цена дивана и доставка?",
+        "Подберите диван с доставкой",
+        "Какие модели доступны в рассрочку?",
+        "Доставка и выбор обивки",
+        "А сколько?",
+        "Да",
+        "Диван для сна",
+        "Какие диваны есть с доставкой?",
+        "Какие у вас диваны с доставкой?",
+        "Какой диван можно заказать с доставкой?",
+        "Покажите диваны в рассрочку",
+    ],
+)
+def test_ambiguous_sales_and_mixed_intents_keep_legacy(text):
+    assert TextWorkflowRouter().route(request_data(text)) == LEGACY_PLAN
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"reply": "text"},
+        SupportOutput("ok", "answer", ()),
+        SupportOutput("ok", SupportKind.ANSWER, ["id"]),
+        SupportOutput("ok", SupportKind.ANSWER, ("id", "id")),
+        KnowledgeOutput([Evidence("id", "s", "fact", 1)]),
+        KnowledgeOutput((Evidence("id", "s", "fact", float("nan")),)),
+        KnowledgeOutput((Evidence("id", "s", "fact", True),)),
+        KnowledgeOutput((Evidence("id", "s", "fact", -1),)),
+        KnowledgeOutput((Evidence("id", "s", "fact", 1), Evidence("id", "s", "fact", 1))),
+    ],
+)
+def test_contract_rejects_untyped_or_invalid_payload(payload):
+    assert not valid_result(AgentResult(AgentStatus.SUCCESS, payload))
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"session_generation": True},
+        {"session_generation": -1},
+        {"conversation_id": 1},
+        {"previous_results": []},
+    ],
+)
+def test_request_rejects_invalid_identity_and_previous_results(changes):
+    assert not valid_request(replace(request_data(), **changes))
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "not-json",
+        "```json\n{}\n```",
+        "[]",
+        "{}",
+        '{"reply":"ok","reply":"other","kind":"answer","evidence_ids":["id"]}',
+        support_json(["unknown"]),
+        support_json(["id", "id"]),
+        support_json([]),
+        support_json(["id"], kind="unknown"),
+        support_json(["id"], reply=" "),
+        support_json(["id"], reply="x" * 451),
+        '{"reply":"ok","kind":"answer","evidence_ids":"id"}',
+        '{"reply":"ok","kind":"answer","evidence_ids":[1]}',
+        '{"reply":"ok","kind":"answer","evidence_ids":["id"],"lead":{}}',
+    ],
+)
+def test_support_strict_parser_fails_closed(raw):
+    knowledge = KnowledgeOutput((Evidence("id", "facts.md", "fact", 1.0),))
+    with pytest.raises(APIError, match="invalid_support_response"):
+        parse_support(raw, knowledge, 450)
+
+
+@pytest.mark.parametrize("kind", ["clarification", "insufficient_information"])
+def test_support_empty_knowledge_allows_honest_non_answer(kind):
+    output = parse_support(
+        support_json(kind=kind, reply="Данных недостаточно. Уточните город?"),
+        KnowledgeOutput(),
+        450,
+    )
+    assert output.kind.value == kind and output.evidence_ids == ()
+
+
+def test_text_workflow_passes_bounded_evidence_and_selected_model_once():
+    calls = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        assert body["model"] == "chosen/model"
+        context = json.loads(body["messages"][1]["content"])
+        assert context["message"] == "Какие условия доставки?"
+        assert context["state"]["lead"]["city"] == "Синтетический город"
+        assert "knowledge" not in context
+        assert all(item["source"] == "service.md" for item in context["evidence"])
+        assert "Компания основана" not in body["messages"][1]["content"]
+        return completion(support_json([context["evidence"][0]["evidence_id"]]))
+
+    async def run():
+        settings = Settings(openrouter_api_key="synthetic-key")
+        async with OpenRouterClient(settings, transport=httpx.MockTransport(handler)) as client:
+            result = await create_text_orchestrator(settings, client).run(request_data())
+        assert result.agent_id == "knowledge_support"
+        assert result.consultation is None
+        assert result.output.kind is SupportKind.ANSWER
+        assert tuple(step.agent_id for step in result.steps) == (KNOWLEDGE, SUPPORT)
+        assert result.evidence[0].evidence_id in result.output.evidence_ids
+        assert result.completion_received
+        assert result.session_id == "session-1"
+
+    asyncio.run(run())
+    assert len(calls) == 1
+
+
+def test_workflow_order_and_previous_results_are_operation_local():
+    calls = []
+    knowledge = KnowledgeOutput((Evidence("id", "s", "fact", 1.0),))
+
+    class Knowledge:
+        async def execute(self, request):
+            calls.append("knowledge")
+            assert request.previous_results == ()
+            return AgentResult(AgentStatus.SUCCESS, knowledge)
+
+    class Support:
+        async def execute(self, request):
+            calls.append("support")
+            assert request.previous_results == (
+                StepResult(KNOWLEDGE, AgentResult(AgentStatus.SUCCESS, knowledge)),
+            )
+            return AgentResult(
+                AgentStatus.SUCCESS, SupportOutput("Ответ", SupportKind.ANSWER, ("id",))
+            )
+
+    class Composer(ResponseComposer):
+        def compose(self, results):
+            calls.append("compose")
+            return super().compose(results)
+
+    class Validator(ResponseValidator):
+        def validate(self, response):
+            calls.append("validate")
+            return super().validate(response)
+
+    registry = AgentRegistry()
+    registry.register(KNOWLEDGE, Knowledge())
+    registry.register(SUPPORT, Support())
+    core = MainOrchestrator(
+        AgentRuntime(registry), TextWorkflowRouter(), Composer(), Validator(Settings())
+    )
+    request = request_data()
+    asyncio.run(core.run(request))
+    assert calls == ["knowledge", "support", "compose", "validate"]
+    assert request.previous_results == ()
+    injected = replace(
+        request,
+        previous_results=(StepResult(KNOWLEDGE, AgentResult(AgentStatus.SUCCESS, knowledge)),),
+    )
+    with pytest.raises(APIError, match="invalid_agent_request"):
+        asyncio.run(core.run(injected))
+
+
+def test_failed_knowledge_stops_before_support_and_preserves_safe_error():
+    registry = AgentRegistry()
+    knowledge, support = AsyncMock(), AsyncMock()
+    knowledge.execute.return_value = AgentResult(
+        AgentStatus.FAILED, error=AgentError("search", "unavailable")
+    )
+    registry.register(KNOWLEDGE, knowledge)
+    registry.register(SUPPORT, support)
+    core = MainOrchestrator(
+        AgentRuntime(registry),
+        TextWorkflowRouter(),
+        ResponseComposer(),
+        ResponseValidator(Settings()),
+    )
+    with pytest.raises(APIError, match="search: unavailable"):
+        asyncio.run(core.run(request_data()))
+    support.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize("kind", ["clarification", "insufficient_information"])
+def test_empty_knowledge_does_not_stop_workflow(kind):
+    client = AsyncMock(spec=OpenRouterClient)
+    client.complete.return_value = support_json(kind=kind, reply="Не хватает данных.")
+    request = replace(request_data(), business=replace(request_data().business, knowledge=()))
+    result = asyncio.run(create_text_orchestrator(Settings(), client).run(request))
+    assert result.text == "Не хватает данных."
+    assert result.output.kind.value == kind
+    assert result.evidence == ()
+    client.complete.assert_awaited_once()
+
+
+@pytest.mark.parametrize("failure", ["format", "provider", "unknown_evidence"])
+def test_support_errors_reject_reply_and_account_for_completion(failure):
+    client = AsyncMock(spec=OpenRouterClient)
+    if failure == "provider":
+        client.complete.side_effect = APIError(
+            "openrouter", "http_error", 429, definitely_not_sent=True
+        )
+    else:
+        client.complete.return_value = (
+            "bad-json" if failure == "format" else support_json(["unknown"])
+        )
+    with pytest.raises(APIError) as captured:
+        asyncio.run(create_text_orchestrator(Settings(), client).run(request_data()))
+    assert captured.value.completion_received == (failure != "provider")
+    if failure == "provider":
+        assert captured.value.status_code == 429 and captured.value.definitely_not_sent
+    else:
+        assert captured.value.code == "invalid_support_response"
+
+
+def test_support_requires_previous_knowledge_without_calling_model():
+    client = AsyncMock(spec=OpenRouterClient)
+    result = asyncio.run(SupportSpecialist(Settings(), client).execute(request_data()))
+    assert result.status is AgentStatus.FAILED
+    assert result.error.code == "missing_knowledge_result"
+    client.complete.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "mutation", ["unknown_id", "wrong_text", "wrong_source", "wrong_status", "wrong_order"]
+)
+def test_final_validator_rejects_tampered_support_response(mutation):
+    evidence = Evidence("id", "facts.md", "fact", 1.0)
+    knowledge = StepResult(
+        KNOWLEDGE, AgentResult(AgentStatus.SUCCESS, KnowledgeOutput((evidence,)))
+    )
+    support = StepResult(
+        SUPPORT,
+        AgentResult(
+            AgentStatus.SUCCESS,
+            SupportOutput("Ответ", SupportKind.ANSWER, ("id",)),
+            completion_received=True,
+        ),
+    )
+    response = ResponseComposer().compose((knowledge, support))
+    if mutation == "unknown_id":
+        response = replace(response, output=replace(response.output, evidence_ids=("other",)))
+    elif mutation == "wrong_text":
+        response = replace(response, text="Непроверенный ответ")
+    elif mutation == "wrong_source":
+        response = replace(response, evidence=(replace(evidence, source="other.md"),))
+    elif mutation == "wrong_status":
+        response = replace(response, status=AgentStatus.NEEDS_CLARIFICATION)
+    else:
+        response = replace(response, steps=(support, knowledge))
+    with pytest.raises(APIError, match="invalid_composed_response") as error:
+        ResponseValidator(Settings()).validate(response)
+    assert error.value.completion_received
+
+
+def test_production_factory_keeps_service_questions_on_legacy():
+    client = AsyncMock(spec=OpenRouterClient)
+    client.complete.return_value = '{"reply":"Legacy ответ", "lead":{}}'
+    result = asyncio.run(create_orchestrator(Settings(), client).run(request_data()))
+    assert result.agent_id == LEGACY_CONSULTATION
+    assert result.consultation.reply == "Legacy ответ"
+    assert len(client.complete.call_args.args[0]) == 3
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        WorkflowPlan("empty", ()),
+        WorkflowPlan("loop", (WorkflowStep(KNOWLEDGE), WorkflowStep(KNOWLEDGE))),
+        WorkflowPlan("bad", ("knowledge",)),
+    ],
+)
+def test_malformed_workflow_never_calls_an_agent(plan):
+    agent = AsyncMock()
+    registry = AgentRegistry()
+    registry.register(KNOWLEDGE, agent)
+
+    class Router:
+        def route(self, request):
+            return plan
+
+    core = MainOrchestrator(
+        AgentRuntime(registry), Router(), ResponseComposer(), ResponseValidator(Settings())
+    )
+    with pytest.raises(APIError, match="invalid_workflow_plan"):
+        asyncio.run(core.run(request_data()))
+    agent.execute.assert_not_awaited()
+
+
+def test_model_dialogue_support_preserves_lead_and_session_and_resets_cleanly(tmp_path):
+    dialogue = ModelDialogue(Settings(knowledge_base_path=tmp_path / "absent"), knowledge=DOCUMENTS)
+    dialogue.lead = Lead(city="Минск", phone="synthetic-phone")
+    before = dialogue.state()
+    client = AsyncMock(spec=OpenRouterClient)
+    client.complete.return_value = support_json(
+        kind="clarification", reply="Уточните место доставки?"
+    )
+    asyncio.run(dialogue.reply("Какие условия доставки?", client))
+    assert dialogue.lead == Lead(city="Минск", phone="synthetic-phone")
+    assert dialogue.session_id == before["session_id"]
+    restored = ModelDialogue(dialogue.settings, knowledge=DOCUMENTS)
+    restored.restore(dialogue.state())
+    assert restored.state() == dialogue.state()
+    dialogue.reset()
+    assert dialogue.conversation_id == before["conversation_id"]
+    assert dialogue.session_id != before["session_id"]
+    assert dialogue.session_generation == 1
+    assert dialogue.history == [] and dialogue.lead == Lead()
+    assert restored.history and restored.session_id == before["session_id"]
+
+
+def test_reset_during_generation_discards_late_result(tmp_path):
+    async def run():
+        dialogue = ModelDialogue(Settings(knowledge_base_path=tmp_path / "absent"), knowledge=())
+        started, release = asyncio.Event(), asyncio.Event()
+
+        class Client:
+            async def complete(self, messages, *, model):
+                started.set()
+                await release.wait()
+                return support_json(kind="insufficient_information", reply="Нет данных.")
+
+        task = asyncio.create_task(dialogue.reply("Какая гарантия?", Client()))
+        await started.wait()
+        dialogue.reset()
+        after = dialogue.state()
+        release.set()
+        with pytest.raises(APIError, match="test_dialogue_superseded"):
+            await task
+        assert dialogue.state() == after
+
+    asyncio.run(run())

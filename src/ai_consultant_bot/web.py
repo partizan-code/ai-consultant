@@ -134,14 +134,15 @@ def create_app(
         payload = await read_payload(request, settings.webhook_max_bytes)
         if (
             not isinstance(payload, dict)
-            or set(payload) != {"model"}
-            or not isinstance(payload["model"], str)
+            or not payload
+            or not set(payload) <= {"model", "support_system_prompt"}
+            or any(not isinstance(value, str) for value in payload.values())
         ):
-            raise HTTPException(400, "Model is required")
+            raise HTTPException(400, "Invalid settings")
         try:
-            return await run_in_threadpool(update_settings, settings, payload["model"])
+            return await run_in_threadpool(update_settings, settings, **payload)
         except ValueError:
-            raise HTTPException(400, "Invalid model identifier") from None
+            raise HTTPException(400, "Invalid settings") from None
 
     @app.get("/admin/connectors", dependencies=[Depends(require_admin)])
     def list_connectors(request: Request) -> dict[str, Any]:
@@ -196,7 +197,11 @@ def create_app(
                 raise HTTPException(503, "Test model configuration is unavailable") from None
         selected = await run_in_threadpool(read_settings, settings)
         test_settings = replace(test_settings, default_model=selected["model"])
-        dialogue = ModelDialogue(test_settings, knowledge=request.app.state.knowledge.documents)
+        dialogue = ModelDialogue(
+            test_settings,
+            knowledge=request.app.state.knowledge.documents,
+            support_system_prompt=selected["support_system_prompt"],
+        )
         try:
             dialogue.restore(payload["state"])
         except ValueError:
