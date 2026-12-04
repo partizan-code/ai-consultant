@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -21,6 +21,7 @@ from ai_consultant_bot.ai_core.decision import (
 )
 from ai_consultant_bot.ai_core.knowledge import KnowledgeSpecialist, LocalKnowledgeRetriever
 from ai_consultant_bot.ai_core.legacy import build_legacy_request, create_orchestrator
+from ai_consultant_bot.ai_core.responses import OrchestrationError
 from ai_consultant_bot.ai_core.routing import LEGACY_PLAN, SUPPORT_PLAN, TextWorkflowRouter
 from ai_consultant_bot.ai_core.text_workflow import create_text_orchestrator
 from ai_consultant_bot.api_http import APIError
@@ -49,6 +50,221 @@ def completion(data):
     return httpx.Response(
         200, json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(data)}}]}
     )
+
+
+def sent_decision_context(request, queries=("адрес",)):
+    calls = []
+
+    def handler(http_request):
+        calls.append(json.loads(http_request.content))
+        return decision_completion(queries=queries)
+
+    async def run():
+        settings = Settings(openrouter_api_key="synthetic-key")
+        async with OpenRouterClient(settings, transport=httpx.MockTransport(handler)) as client:
+            result = await DecisionRouter(settings, client).decide(request)
+        assert result.error_code is None and result.completion_received
+        assert result.decision.knowledge_queries == queries
+
+    asyncio.run(run())
+    assert len(calls) == 1
+    return json.loads(calls[0]["messages"][1]["content"])
+
+
+@pytest.fixture
+def private_request():
+    return replace(
+        request_data(),
+        request_id="private-request-id",
+        session_id="private-session-id",
+        conversation_id="private-conversation-id",
+        session_generation=987654,
+        state=replace(
+            request_data().state,
+            lead=Lead(
+                name="Тестовый Клиент",
+                phone="+375 (29) 000-00-01",
+                furniture_type="private-furniture",
+                dimensions="private-dimensions",
+                budget="private-budget",
+                city="Гродно",
+                purchase_time="private-purchase-time",
+            ),
+        ),
+        business=replace(
+            request_data().business,
+            post={"post_description": "private-post", "post_owner": "private-client-id"},
+            knowledge=(KnowledgeDocument("private-source", "private-knowledge"),),
+        ),
+    )
+
+
+def test_decision_payload_omits_state_identifiers_and_business_context(private_request):
+    context = sent_decision_context(private_request)
+    assert set(context) == {"message", "history", "workflows"}
+    serialized = json.dumps(context, ensure_ascii=False)
+    for value in (
+        "private-",
+        "987654",
+        "Тестовый Клиент",
+        "375",
+        "lead",
+        "budget",
+        "dimensions",
+        "request_id",
+        "session_id",
+        "session_generation",
+        "conversation_id",
+        "payment_options",
+    ):
+        assert value not in serialized
+
+
+@pytest.mark.parametrize(
+    "text,cleaned",
+    [
+        ("Тестовый Клиент, как доставить в Гродно?", "[CLIENT_NAME], как доставить в Гродно?"),
+        ("тестовый клиент", "[CLIENT_NAME]"),
+        ("Мой телефон +375 (29) 000-00-01", "Мой телефон [PHONE]"),
+        ("Позвоните 375290000001", "Позвоните [PHONE]"),
+        ("Другой телефон +7 (999) 000-00-02", "Другой телефон [PHONE]"),
+        ("Напишите test.client+tag@example.org.", "Напишите [EMAIL]."),
+        ("Заказ № AB-123/45 доставят в Гродно?", "Заказ № [ORDER_ID] доставят в Гродно?"),
+        ("Статус договора 12345?", "Статус договора [ORDER_ID]?"),
+        ("order ID: ZX-789", "order ID: [ORDER_ID]"),
+        ("Гродно, ул. Примерная, д. 17, кв. 8", "Гродно, [ADDRESS]"),
+        ("Гродно, пр-т Тестовый 10/2, корп. 3", "Гродно, [ADDRESS]"),
+        ("Заказ на диван, договор доставки", "Заказ на диван, договор доставки"),
+        ("2026-12-05 18:30, после шести можно?", "2026-12-05 18:30, после шести можно?"),
+        ("05.12.2026 18:30, а в субботу?", "05.12.2026 18:30, а в субботу?"),
+    ],
+)
+def test_same_redaction_in_current_and_both_history_directions(private_request, text, cleaned):
+    request = replace(
+        private_request,
+        message=text,
+        history=(
+            HistoryMessage("incoming", text),
+            HistoryMessage("outgoing", text),
+            HistoryMessage("incoming", text),
+        ),
+    )
+    before = (request.message, request.history, asdict(request.state), dict(request.business.post))
+    context = sent_decision_context(request)
+    assert context["message"] == cleaned
+    assert context["history"] == [
+        {"direction": "incoming", "text": cleaned},
+        {"direction": "outgoing", "text": cleaned},
+    ]
+    assert (
+        request.message,
+        request.history,
+        asdict(request.state),
+        dict(request.business.post),
+    ) == before
+
+
+def test_known_short_phone_and_name_word_boundaries(private_request):
+    request = replace(
+        private_request,
+        message="Анна, моя ванна: 123-45-67. Доставка в Гродно?",
+        state=replace(private_request.state, lead=Lead(name="Анна", phone="1234567")),
+    )
+    assert sent_decision_context(request)["message"] == (
+        "[CLIENT_NAME], моя ванна: [PHONE]. Доставка в Гродно?"
+    )
+
+
+@pytest.mark.parametrize("width", [20, 1000])
+def test_sent_history_has_chronological_limits_and_redacts_before_clipping(width):
+    history = tuple(
+        HistoryMessage("incoming" if index % 2 == 0 else "outgoing", f"{index:02}:" + "x" * width)
+        for index in range(50)
+    )
+    request = replace(request_data(), history=history)
+    context = sent_decision_context(request)
+    expected, remaining = [], DECISION_HISTORY_CHARS
+    for item in reversed(history[-DECISION_HISTORY_MESSAGES:]):
+        text = item.text[-remaining:]
+        expected.append({"direction": item.direction, "text": text})
+        remaining -= len(text)
+        if remaining <= 0:
+            break
+    assert context["history"] == list(reversed(expected))
+    assert len(context["history"]) <= 12
+    assert sum(len(item["text"]) for item in context["history"]) <= 6000
+    # Clipping the original would retain only the sensitive tail of the email address.
+    request = replace(request, history=(HistoryMessage("outgoing", "a" * 6100 + "@example.org"),))
+    assert sent_decision_context(request)["history"] == [
+        {"direction": "outgoing", "text": "[EMAIL]"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "last_direction,last_text,retained",
+    [
+        ("incoming", "В Гродно?", False),
+        ("outgoing", "В Гродно?", True),
+        ("incoming", "В Гродно? ", True),
+    ],
+)
+def test_current_is_deduplicated_only_when_last_incoming_matches(
+    last_direction, last_text, retained
+):
+    request = replace(
+        request_data("В Гродно?"), history=(HistoryMessage(last_direction, last_text),)
+    )
+    context = sent_decision_context(request)
+    assert context["message"] == "В Гродно?"
+    assert context["history"] == (
+        [{"direction": last_direction, "text": last_text}] if retained else []
+    )
+
+
+def test_deduplication_does_not_expand_selected_history():
+    history = tuple(HistoryMessage("incoming", str(index)) for index in range(20))
+    request = replace(request_data("19"), history=history)
+    assert sent_decision_context(request)["history"] == [
+        {"direction": item.direction, "text": item.text} for item in history[-12:-1]
+    ]
+
+
+@pytest.mark.parametrize("workflow", ["knowledge_support", "legacy_consultation"])
+def test_specialists_keep_original_request_after_decision_redaction(private_request, workflow):
+    text = "Тестовый Клиент, +375 (29) 000-00-01, test@example.org. Доставка в Гродно?"
+    original = replace(private_request, message=text, history=(HistoryMessage("incoming", text),))
+    calls = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        if is_decision(body):
+            return decision_completion(
+                workflow=workflow,
+                intent="service" if workflow == "knowledge_support" else "sales",
+                queries=("доставка",) if workflow == "knowledge_support" else (),
+            )
+        if workflow == "knowledge_support":
+            return completion(
+                {"reply": "Уточните доставку.", "kind": "clarification", "evidence_ids": []}
+            )
+        return completion({"reply": "Legacy ответ.", "lead": {}})
+
+    async def run():
+        settings = Settings(openrouter_api_key="synthetic-key")
+        async with OpenRouterClient(settings, transport=httpx.MockTransport(handler)) as client:
+            result = await create_text_orchestrator(settings, client).run(original)
+        assert result.agent_id == workflow
+
+    asyncio.run(run())
+    assert len(calls) == 2
+    decision = json.loads(calls[0]["messages"][1]["content"])
+    assert decision["message"] == "[CLIENT_NAME], [PHONE], [EMAIL]. Доставка в Гродно?"
+    specialist = json.dumps(calls[1]["messages"], ensure_ascii=False)
+    assert text in specialist
+    for value in asdict(original.state.lead).values():
+        assert value in specialist
+    assert original.message == text and original.history[0].text == text
 
 
 @pytest.mark.parametrize(
@@ -136,8 +352,8 @@ def test_semantic_groups_pass_message_and_use_model_decision(message, queries):
     assert len(calls) == 1 and calls[0]["model"] == "decision/model"
     assert calls[0]["max_tokens"] == 256
     context = json.loads(calls[0]["messages"][1]["content"])
-    assert context["message"] == message and context["history"][-1]["text"] == message
-    assert context["state"]["lead"]["city"] == "Синтетический город"
+    assert context["message"] == message and context["history"] == []
+    assert set(context) == {"message", "history", "workflows"}
     assert {item["workflow_id"] for item in context["workflows"]} == {
         "knowledge_support",
         "legacy_consultation",
@@ -156,6 +372,12 @@ def test_semantic_groups_pass_message_and_use_model_decision(message, queries):
             "После шести можно?",
             "часы работы салона",
         ),
+        (
+            "Доставка в Гродно?",
+            "Доставляем.",
+            "А сколько будет стоить доставка туда?",
+            "доставка Гродно",
+        ),
     ],
 )
 def test_followup_receives_both_sides_of_history(first, reply, followup, query):
@@ -163,14 +385,8 @@ def test_followup_receives_both_sides_of_history(first, reply, followup, query):
         {"direction": direction, "text": text}
         for direction, text in (("incoming", first), ("outgoing", reply), ("incoming", followup))
     ]
-    client = AsyncMock(spec=OpenRouterClient)
-    client.complete.return_value = json.dumps(
-        decision_data(queries=(query,), reason_code="context_followup")
-    )
-    result = asyncio.run(DecisionRouter(Settings(), client).decide(request_data(history=history)))
-    context = json.loads(client.complete.call_args.args[0][1]["content"])
-    assert context["history"] == history and context["message"] == followup
-    assert result.decision.knowledge_queries == (query,)
+    context = sent_decision_context(request_data(history=history), queries=(query,))
+    assert context["history"] == history[:-1] and context["message"] == followup
 
 
 def test_decision_history_is_bounded_and_contract_survives_prompt_override():
@@ -186,7 +402,7 @@ def test_decision_history_is_bounded_and_contract_survives_prompt_override():
 
 
 @pytest.mark.parametrize(
-    "failure", ["provider", "timeout", "bad_json", "unknown_workflow", "empty_queries"]
+    "failure", ["provider", "timeout", "transport", "bad_json", "unknown_workflow", "empty_queries"]
 )
 def test_decision_failure_runs_legacy_once_and_never_support(failure):
     calls = []
@@ -199,6 +415,8 @@ def test_decision_failure_runs_legacy_once_and_never_support(failure):
                 return httpx.Response(503, text="private-provider-body")
             if failure == "timeout":
                 raise httpx.ReadTimeout("private-timeout")
+            if failure == "transport":
+                raise httpx.ConnectError("private-transport-error")
             if failure == "bad_json":
                 return httpx.Response(
                     200,
@@ -243,6 +461,142 @@ def test_deadline_falls_back_without_retry_and_cancellation_propagates():
             await DecisionRouter(Settings(), client).decide(request_data())
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, AttributeError, TypeError])
+@pytest.mark.parametrize("stage", ["context", "completion", "parsing"])
+def test_internal_decision_errors_stop_workflow_and_log_only_safe_metadata(
+    private_request, monkeypatch, error_type, stage
+):
+    text = "Тестовый Клиент +375 (29) 000-00-01 test@example.org"
+    original = replace(private_request, request_id="safe-request-id", message=text)
+    calls, records = [], []
+
+    def fail(*args, **kwargs):
+        raise error_type("private-exception " + text)
+
+    if stage == "context":
+        monkeypatch.setattr("ai_consultant_bot.ai_core.decision.prepare_decision_context", fail)
+    elif stage == "parsing":
+        # A bug in validation must not be mistaken for an invalid model contract.
+        monkeypatch.setattr("ai_consultant_bot.ai_core.decision.valid_decision", fail)
+
+    def handler(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        assert is_decision(body), "Legacy or Support must not run after an internal error"
+        if stage == "completion":
+            fail()
+        return decision_completion(queries=("private-search-query",))
+
+    async def run():
+        settings = Settings(openrouter_api_key="synthetic-key")
+        async with OpenRouterClient(settings, transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(OrchestrationError) as caught:
+                await create_text_orchestrator(settings, client).run(original)
+        error = caught.value
+        assert error.code == "decision_internal_error"
+        assert error.completion_received is (stage == "parsing")
+        assert str(error) == "ai_core: decision_internal_error"
+        assert error.__suppress_context__
+
+    sink = logger.add(lambda message: records.append(message.record))
+    try:
+        asyncio.run(run())
+    finally:
+        logger.remove(sink)
+    assert len(calls) == (0 if stage == "context" else 1)
+    internal = [
+        item for item in records if item["extra"].get("error_code") == "decision_internal_error"
+    ]
+    assert len(internal) == 1
+    assert internal[0]["extra"] == {
+        "request_id": "safe-request-id",
+        "model_role": "decision",
+        "stage": stage,
+        "exception_type": error_type.__name__,
+        "error_code": "decision_internal_error",
+    }
+    assert internal[0]["level"].name == "ERROR" and internal[0]["exception"] is None
+    logged = " ".join(item["message"] + str(item["extra"]) for item in records)
+    for sensitive in (
+        "private-",
+        "Тестовый Клиент",
+        "375",
+        "test@example.org",
+        "fallback",
+        "decision_failed",
+    ):
+        assert sensitive not in logged
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, AttributeError, TypeError])
+def test_internal_decision_error_uses_safe_existing_http_boundary(
+    tmp_path, monkeypatch, error_type
+):
+    settings = Settings(
+        database_path=tmp_path / "test.sqlite3",
+        knowledge_base_path=tmp_path / "absent",
+        admin_token="synthetic-admin",
+        openrouter_api_key="synthetic-key",
+    )
+    calls = []
+
+    def fail(*args, **kwargs):
+        raise error_type("private-exception +375290000001 test@example.org")
+
+    monkeypatch.setattr("ai_consultant_bot.ai_core.decision.valid_decision", fail)
+
+    def handler(request):
+        calls.append(json.loads(request.content))
+        return decision_completion()
+
+    async def run():
+        app = create_app(settings, transport=httpx.MockTransport(handler))
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app),
+                base_url="http://testserver",
+                headers={"Authorization": "Bearer synthetic-admin"},
+            ) as client:
+                response = await client.post(
+                    "/admin/test-chat/reply",
+                    json={"text": "private-client-text +375290000001", "state": empty_test_state()},
+                )
+                assert response.status_code == 409
+                assert response.json() == {"error_code": "decision_internal_error"}
+            with open_database(settings.database_path, timeout=1) as db:
+                for table in ("chats", "messages", "leads", "jobs", "api_calls"):
+                    assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+
+    asyncio.run(run())
+    assert len(calls) == 1 and is_decision(calls[0])
+
+
+@pytest.mark.parametrize("stage", ["completion", "parsing"])
+def test_decision_cancellation_propagates_through_orchestrator_without_fallback(monkeypatch, stage):
+    calls = []
+
+    def cancel(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    if stage == "parsing":
+        monkeypatch.setattr("ai_consultant_bot.ai_core.decision.parse_decision", cancel)
+
+    def handler(request):
+        calls.append(json.loads(request.content))
+        if stage == "completion":
+            cancel()
+        return decision_completion()
+
+    async def run():
+        settings = Settings(openrouter_api_key="synthetic-key")
+        async with OpenRouterClient(settings, transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(asyncio.CancelledError):
+                await create_text_orchestrator(settings, client).run(request_data())
+
+    asyncio.run(run())
+    assert len(calls) == 1 and is_decision(calls[0])
 
 
 def test_unknown_typed_workflow_is_never_executed_and_queries_are_not_inferred():
