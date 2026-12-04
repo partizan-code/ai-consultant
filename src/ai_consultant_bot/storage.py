@@ -10,9 +10,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ai_consultant_bot.config import Settings
+from ai_consultant_bot.connectors.base import ChatKey as ChatKey
 
 if TYPE_CHECKING:
-    from ai_consultant_bot.events import MessageEvent
+    from ai_consultant_bot.connectors.base import MessageEvent
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (
@@ -21,6 +22,7 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 CREATE TABLE IF NOT EXISTS chats (
     id INTEGER PRIMARY KEY,
+    connector_id TEXT NOT NULL DEFAULT 'umnico',
     account_id TEXT NOT NULL,
     lead_id TEXT NOT NULL,
     integration_id TEXT NOT NULL,
@@ -28,7 +30,8 @@ CREATE TABLE IF NOT EXISTS chats (
     source_id TEXT NOT NULL,
     paused INTEGER NOT NULL DEFAULT 1 CHECK (paused IN (0, 1)),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    UNIQUE (account_id, lead_id, integration_id, source_type, source_id)
+    reply_block_reason TEXT,
+    UNIQUE (connector_id, account_id, lead_id, integration_id, source_type, source_id)
 );
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY,
@@ -43,7 +46,9 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE TABLE IF NOT EXISTS chat_profiles (
     chat_id INTEGER PRIMARY KEY REFERENCES chats(id),
-    instagram_username TEXT NOT NULL,
+    profile_username TEXT NOT NULL,
+    profile_url TEXT,
+    profile_label TEXT,
     occurred_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS leads (
@@ -108,15 +113,6 @@ CREATE TABLE IF NOT EXISTS message_previews (
 
 
 @dataclass(frozen=True)
-class ChatKey:
-    account_id: str
-    lead_id: str
-    integration_id: str
-    source_type: str
-    source_id: str
-
-
-@dataclass(frozen=True)
 class Lead:
     name: str | None = None
     phone: str | None = None
@@ -149,6 +145,11 @@ def initialize_database(connection: sqlite3.Connection, settings: Settings) -> N
     columns = {row["name"] for row in connection.execute("PRAGMA table_info(jobs)")}
     if columns and "generation" not in columns:
         raise RuntimeError("Stop backend and run python -m ai_consultant_bot.migrate_suggestions")
+    chat_columns = {row["name"] for row in connection.execute("PRAGMA table_info(chats)")}
+    if chat_columns and "connector_id" not in chat_columns:
+        raise RuntimeError(
+            "Stop backend, back up and run python -m ai_consultant_bot.migrate_connectors"
+        )
     connection.executescript(SCHEMA)
     with connection:
         connection.executemany(
@@ -179,25 +180,25 @@ def set_setting(connection: sqlite3.Connection, key: str, value: str) -> None:
 def save_chat(connection: sqlite3.Connection, key: ChatKey) -> int:
     values = tuple(asdict(key).values())
     connection.execute(
-        "INSERT INTO chats(account_id, lead_id, integration_id, source_type, source_id, paused) "
-        "VALUES (?, ?, ?, ?, ?, COALESCE((SELECT MAX(paused) FROM chats "
-        "WHERE account_id = ? AND lead_id = ? AND integration_id = ?), 1)) "
+        "INSERT INTO chats(account_id, lead_id, integration_id, source_type, source_id, connector_id, paused) "
+        "VALUES (?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(paused) FROM chats "
+        "WHERE account_id = ? AND lead_id = ? AND integration_id = ? AND connector_id = ?), 1)) "
         "ON CONFLICT DO NOTHING",
-        (*values, key.account_id, key.lead_id, key.integration_id),
+        (*values, key.account_id, key.lead_id, key.integration_id, key.connector_id),
     )
     row = connection.execute(
         "SELECT id FROM chats WHERE account_id = ? AND lead_id = ? AND integration_id = ? "
-        "AND source_type = ? AND source_id = ?",
+        "AND source_type = ? AND source_id = ? AND connector_id = ?",
         values,
     ).fetchone()
     return row["id"]
 
 
 def conversation_chat_ids(connection: sqlite3.Connection, chat_id: int) -> list[int]:
-    """Group source routes by Umnico customer, within one account and integration."""
+    """Group routes within a single connection, account, customer and integration."""
     rows = connection.execute(
         "SELECT peer.id FROM chats c JOIN chats peer ON peer.account_id = c.account_id "
-        "AND peer.lead_id = c.lead_id AND peer.integration_id = c.integration_id "
+        "AND peer.lead_id = c.lead_id AND peer.integration_id = c.integration_id AND peer.connector_id = c.connector_id "
         "WHERE c.id = ? ORDER BY peer.id",
         (chat_id,),
     ).fetchall()
@@ -278,14 +279,19 @@ def store_event(
 ) -> bool:
     """Caller holds BEGIN IMMEDIATE; deduplicate across lead/source changes.
 
-    Umnico message IDs are scoped to account and integration, never webhookId.
+    External message IDs are scoped to connection, account and integration.
     Replayed imported messages stay imported and never acquire a reply job.
     """
     existing = connection.execute(
         "SELECT m.id, m.direction, m.chat_id, c.lead_id, c.source_type, c.source_id "
         "FROM messages m JOIN chats c ON c.id = m.chat_id "
-        "WHERE c.account_id = ? AND c.integration_id = ? AND m.external_id = ?",
-        (event.chat.account_id, event.chat.integration_id, event.external_id),
+        "WHERE c.account_id = ? AND c.integration_id = ? AND m.external_id = ? AND c.connector_id = ?",
+        (
+            event.chat.account_id,
+            event.chat.integration_id,
+            event.external_id,
+            event.chat.connector_id,
+        ),
     ).fetchone()
     if existing is not None:
         if existing["direction"] != event.direction:
@@ -300,6 +306,9 @@ def store_event(
         save_outgoing_receipt(connection, existing["id"], event)
         return False
     chat_id = save_chat(connection, event.chat)
+    connection.execute(
+        "UPDATE chats SET reply_block_reason = ? WHERE id = ?", (event.reply_block_reason, chat_id)
+    )
     save_chat_profile(connection, chat_id, event)
     save_message(
         connection,
@@ -324,7 +333,7 @@ def store_event(
             event.post_url,
             event.post_description,
             event.post_owner,
-            "comment_private_reply_unverified" if event.chat.source_type == "comment" else None,
+            event.reply_block_reason,
         ),
     )
     save_outgoing_receipt(connection, message_id, event)
@@ -352,14 +361,20 @@ def store_event(
 
 def save_chat_profile(connection: sqlite3.Connection, chat_id: int, event: MessageEvent) -> None:
     """Enrich replayed history too, without letting older logins replace newer ones."""
-    if event.direction != "incoming" or event.instagram_username is None:
+    if event.direction != "incoming" or event.profile_username is None:
         return
     connection.execute(
-        "INSERT INTO chat_profiles(chat_id, instagram_username, occurred_at) VALUES (?, ?, ?) "
-        "ON CONFLICT(chat_id) DO UPDATE SET instagram_username = excluded.instagram_username, "
-        "occurred_at = excluded.occurred_at "
+        "INSERT INTO chat_profiles(chat_id, profile_username, occurred_at, profile_url, profile_label) VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(chat_id) DO UPDATE SET profile_username = excluded.profile_username, "
+        "occurred_at = excluded.occurred_at, profile_url = excluded.profile_url, profile_label = excluded.profile_label "
         "WHERE julianday(excluded.occurred_at) >= julianday(chat_profiles.occurred_at)",
-        (chat_id, event.instagram_username, event.occurred_at),
+        (
+            chat_id,
+            event.profile_username,
+            event.occurred_at,
+            event.profile_url,
+            event.profile_label,
+        ),
     )
 
 
@@ -396,7 +411,7 @@ def save_outgoing_receipt(
         "SELECT 1 FROM messages m JOIN chats c ON c.id = m.chat_id "
         "WHERE m.id = ? AND m.text = ? AND m.direction = 'outgoing' "
         "AND c.account_id = ? AND c.lead_id = ? AND c.integration_id = ? "
-        "AND c.source_type = ? AND c.source_id = ?",
+        "AND c.source_type = ? AND c.source_id = ? AND c.connector_id = ?",
         (message_id, event.text, *asdict(event.chat).values()),
     ).fetchone()
     if matches is None:
@@ -414,21 +429,32 @@ def save_outgoing_receipt(
     reconcile_outgoing_attempt(connection, event.custom_id)
 
 
-def claim_next_job(connection: sqlite3.Connection) -> sqlite3.Row | None:
+def claim_next_job(
+    connection: sqlite3.Connection, connector_ids: list[str] | None = None
+) -> sqlite3.Row | None:
     """Caller holds BEGIN IMMEDIATE; one active job per conversation, FIFO."""
+    if connector_ids == []:
+        return None
+    connector_filter = (
+        ""
+        if connector_ids is None
+        else "AND c.connector_id IN (" + ",".join("?" for _ in connector_ids) + ") "
+    )
     row = connection.execute(
         "SELECT j.id, j.message_id, j.generation, m.chat_id FROM jobs j "
         "JOIN messages m ON m.id = j.message_id JOIN chats c ON c.id = m.chat_id "
         "WHERE j.status = 'pending' AND c.paused = 0 "
-        "AND NOT EXISTS (SELECT 1 FROM jobs active JOIN messages am "
+        + connector_filter
+        + "AND NOT EXISTS (SELECT 1 FROM jobs active JOIN messages am "
         "ON am.id = active.message_id JOIN chats ac ON ac.id = am.chat_id "
         "WHERE ac.account_id = c.account_id AND ac.lead_id = c.lead_id "
-        "AND ac.integration_id = c.integration_id "
+        "AND ac.integration_id = c.integration_id AND ac.connector_id = c.connector_id "
         "AND (active.status = 'processing' OR (active.status = 'unknown' AND c.paused = 0))) "
         "AND NOT EXISTS (SELECT 1 FROM outgoing_attempts o JOIN chats oc ON oc.id = o.chat_id "
         "WHERE oc.account_id = c.account_id AND oc.lead_id = c.lead_id "
-        "AND oc.integration_id = c.integration_id AND o.status = 'unknown' AND c.paused = 0) "
-        "ORDER BY j.id LIMIT 1"
+        "AND oc.integration_id = c.integration_id AND oc.connector_id = c.connector_id AND o.status = 'unknown' AND c.paused = 0) "
+        "ORDER BY j.id LIMIT 1",
+        connector_ids or (),
     ).fetchone()
     if row is not None:
         connection.execute("UPDATE jobs SET status = 'processing' WHERE id = ?", (row["id"],))
@@ -442,7 +468,7 @@ def record_api_call(
     *,
     status_code: int | None = None,
     error_code: str | None = None,
-    service: str = "umnico",
+    service: str = "connector",
 ) -> None:
     connection.execute(
         "INSERT INTO api_calls(service, operation, status_code, elapsed_ms, error_code) "
@@ -480,7 +506,7 @@ def consultation_is_current(connection: sqlite3.Connection, job_id: int, generat
             "AND j.generation = ? "
             "AND NOT EXISTS (SELECT 1 FROM messages newer JOIN chats nc ON nc.id = newer.chat_id "
             "WHERE nc.account_id = c.account_id AND nc.lead_id = c.lead_id "
-            "AND nc.integration_id = c.integration_id "
+            "AND nc.integration_id = c.integration_id AND nc.connector_id = c.connector_id "
             "AND newer.imported = 0 AND newer.id > m.id "
             "AND (newer.direction = 'incoming' OR NOT EXISTS ("
             "SELECT 1 FROM outgoing_receipts r JOIN outgoing_attempts a "
@@ -605,12 +631,15 @@ def recover_interrupted_jobs(connection: sqlite3.Connection) -> int:
     return len(rows)
 
 
-def interrupt_consultation(connection: sqlite3.Connection, job_id: int, generation: int) -> None:
+def interrupt_consultation(
+    connection: sqlite3.Connection, job_id: int, generation: int, *, cancelled: bool = False
+) -> None:
     attempt = connection.execute(
         "SELECT status FROM outgoing_attempts WHERE request_id = ?",
         (f"consultation:{job_id}",),
     ).fetchone()
-    status = attempt["status"] if attempt else "failed"
+    # Graceful shutdown is equivalent to restart recovery when no send was reserved.
+    status = attempt["status"] if attempt else "pending" if cancelled else "failed"
     finish_consultation_job(
         connection, job_id, "done" if status in {"sent", "blocked"} else status, generation
     )

@@ -9,7 +9,8 @@ from loguru import logger
 
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
-from ai_consultant_bot.events import parse_event, parse_history_message
+from ai_consultant_bot.connectors.base import MessageEvent, MessagingConnector
+from ai_consultant_bot.connectors.registry import ConnectorRegistry
 from ai_consultant_bot.storage import (
     cancel_generation,
     consultation_is_current,
@@ -19,15 +20,11 @@ from ai_consultant_bot.storage import (
     record_api_call,
     store_event,
 )
-from ai_consultant_bot.umnico import UmnicoClient
 
 
-def ingest_event(settings: Settings, payload: Any) -> str:
-    event = parse_event(payload)
+def ingest_event(settings: Settings, event: MessageEvent | None) -> str:
     if event is None:
-        known_types = {"customer.created", "lead.created", "lead.changed"}
-        event_type = payload["type"] if payload["type"] in known_types else "unknown"
-        logger.info("Webhook: событие {} пропущено.", event_type)
+        logger.info("Webhook: служебное событие пропущено.")
         return "ignored"
     with open_database(settings.database_path, timeout=settings.database_timeout) as connection:
         with connection:
@@ -42,7 +39,7 @@ def ingest_event(settings: Settings, payload: Any) -> str:
                     "WHERE a.request_id = ? AND a.status = 'sent' AND a.chat_id = m.chat_id "
                     "AND a.text = m.text AND m.external_id = ? AND m.text = ? "
                     "AND c.account_id = ? AND c.lead_id = ? AND c.integration_id = ? "
-                    "AND c.source_type = ? AND c.source_id = ?",
+                    "AND c.source_type = ? AND c.source_id = ? AND c.connector_id = ?",
                     (
                         event.custom_id,
                         event.external_id,
@@ -52,6 +49,7 @@ def ingest_event(settings: Settings, payload: Any) -> str:
                         event.chat.integration_id,
                         event.chat.source_type,
                         event.chat.source_id,
+                        event.chat.connector_id,
                     ),
                 ).fetchone()
                 is not None
@@ -62,7 +60,7 @@ def ingest_event(settings: Settings, payload: Any) -> str:
         logger.info("Webhook: повторная доставка сообщения пропущена.")
         return "duplicate"
     direction = "входящее" if event.direction == "incoming" else "исходящее"
-    source = "Direct" if event.chat.source_type == "message" else "комментарий"
+    source = event.chat.source_type
     logger.info("Webhook: {} сообщение ({}) сохранено.", direction, source)
     return "saved"
 
@@ -82,72 +80,61 @@ def get_chat_route(settings: Settings, chat_id: int) -> dict[str, Any]:
 
 
 async def resolve_chat_route(
-    settings: Settings, client: UmnicoClient, chat_id: int
+    settings: Settings, client: MessagingConnector, chat_id: int
 ) -> dict[str, Any]:
     route = get_chat_route(settings, chat_id)
-    if route["source_real_id"] is None:
-        threads = await client.list_threads(route["lead_id"])
-        matches = {
-            str(thread["realId"])
-            for thread in threads
-            if thread["id"] == route["source_id"]
-            and thread["type"] == route["source_type"]
-            and str(thread["saId"]) == route["integration_id"]
-            and thread["realId"] is not None
-        }
-        if not matches:
-            raise APIError("umnico", "missing_source_real_id")
-        if len(matches) != 1:
-            raise APIError("umnico", "ambiguous_source_real_id")
-        route["source_real_id"] = matches.pop()
-    return route
+    if route["connector_id"] != client.connector_id:
+        raise APIError("connector", "route_mismatch")
+    return await client.resolve_route(route)
 
 
 async def import_conversation_history(
-    settings: Settings, client: UmnicoClient, chat_id: int
+    settings: Settings,
+    client: MessagingConnector,
+    chat_id: int,
+    *,
+    registry: ConnectorRegistry | None = None,
 ) -> int:
     """Import each preserved source, also backfilling previews on duplicate messages."""
     with open_database(settings.database_path, timeout=settings.database_timeout) as connection:
         member_ids = conversation_chat_ids(connection, chat_id)
     count = 0
     for member_id in member_ids:
-        count += await import_history(settings, client, member_id)
+        count += await import_history(settings, client, member_id, registry=registry)
     return count
 
 
-async def import_history(settings: Settings, client: UmnicoClient, chat_id: int) -> int:
-    if not settings.umnico_history_verified:
-        raise APIError("umnico", "history_contract_unverified")
-    route = await resolve_chat_route(settings, client, chat_id)
+async def import_history(
+    settings: Settings,
+    client: MessagingConnector,
+    chat_id: int,
+    *,
+    registry: ConnectorRegistry | None = None,
+) -> int:
+    if registry is None:
+        route = await resolve_chat_route(settings, client, chat_id)
+    else:
+        async with registry.operation(client.connector_id) as active:
+            route = await resolve_chat_route(settings, active, chat_id)
     cursor: int | None = None
     seen: set[int] = set()
     count = 0
-    for _ in range(settings.history_max_pages):
+    for _ in range(client.history_max_pages):
         started = monotonic()
         error = None
         try:
-            page = await client.history_page(
-                route["lead_id"],
-                route["source_real_id"],
-                cursor=cursor,
-            )
-            if any(item.get("messageId") is None for item in page["messages"]):
-                raise APIError("umnico", "history_message_id_missing")
-            try:
-                events = [parse_history_message(route, item) for item in page["messages"]]
-            except ValueError:
-                raise APIError("umnico", "invalid_history_message") from None
-            if any(
-                event.chat.integration_id != route["integration_id"]
-                or event.chat.source_type != route["source_type"]
-                or event.chat.source_id != route["source_id"]
-                or event.source_real_id != route["source_real_id"]
-                for event in events
-            ):
-                raise APIError("umnico", "history_source_mismatch")
-            next_cursor = page["cursor"]
+            if registry is None:
+                page = await client.history(route, cursor)
+            else:
+                # Release between pages so disabling waits for at most one page.
+                async with registry.operation(client.connector_id) as active:
+                    page = await active.history(route, cursor)
+            events = page.events
+            if any(event.chat.connector_id != route["connector_id"] for event in events):
+                raise APIError(client.connector_id, "history_source_mismatch")
+            next_cursor = page.cursor
             if next_cursor != 0 and next_cursor in seen:
-                raise APIError("umnico", "history_cursor_loop")
+                raise APIError(client.connector_id, "history_cursor_loop")
             with open_database(
                 settings.database_path, timeout=settings.database_timeout
             ) as connection:
@@ -158,7 +145,7 @@ async def import_history(settings: Settings, client: UmnicoClient, chat_id: int)
             error = caught
             raise
         except ValueError:
-            error = APIError("umnico", "invalid_history_message")
+            error = APIError(client.connector_id, "invalid_history_message")
             raise error from None
         finally:
             with (
@@ -171,6 +158,7 @@ async def import_history(settings: Settings, client: UmnicoClient, chat_id: int)
                     connection,
                     "history",
                     int((monotonic() - started) * 1000),
+                    service=client.connector_id,
                     error_code=error.code if error else None,
                     status_code=error.status_code if error else None,
                 )
@@ -179,12 +167,12 @@ async def import_history(settings: Settings, client: UmnicoClient, chat_id: int)
             return count
         seen.add(next_cursor)
         cursor = next_cursor
-    raise APIError("umnico", "history_page_limit")
+    raise APIError(client.connector_id, "history_page_limit")
 
 
 async def send_text(
     settings: Settings,
-    client: UmnicoClient,
+    client: MessagingConnector,
     *,
     chat_id: int,
     text: str,
@@ -195,7 +183,7 @@ async def send_text(
     """Persist uncertainty BEFORE I/O; never retry a request ID.
 
     New IDs also cannot bypass an unresolved send in this chat, including after restart.
-    'sent' means API acceptance, not confirmed delivery to Instagram.
+    'sent' means API acceptance, not confirmed delivery to the customer.
     An internal job_id selects automatic sending and must still own current work.
     """
     if (
@@ -224,7 +212,7 @@ async def send_text(
             "AND status = 'unknown'",
             member_ids,
         ).fetchone():
-            raise APIError("umnico", "unresolved_send")
+            raise APIError(client.connector_id, "unresolved_send")
     if job_id is None:
         with open_database(settings.database_path, timeout=settings.database_timeout) as connection:
             with connection:
@@ -233,12 +221,10 @@ async def send_text(
                     connection.execute("UPDATE chats SET paused = 1 WHERE id = ?", (member_id,))
                     cancel_generation(connection, member_id)
     route = get_chat_route(settings, chat_id)
-    blocked = None
-    if route["source_type"] == "comment":
-        blocked = "comment_private_reply_unverified"
-    elif not settings.umnico_send_verified:
-        blocked = "send_contract_unverified"
-    elif route["source_real_id"] is None:
+    if route["connector_id"] != client.connector_id:
+        raise APIError("connector", "route_mismatch")
+    blocked = client.reply_block_reason(route["source_type"])
+    if not blocked and route["source_real_id"] is None:
         try:
             route = await resolve_chat_route(settings, client, chat_id)
         except APIError as error:
@@ -264,7 +250,7 @@ async def send_text(
                 "AND status = 'unknown'",
                 member_ids,
             ).fetchone():
-                raise APIError("umnico", "unresolved_send")
+                raise APIError(client.connector_id, "unresolved_send")
             if (
                 job_id is not None
                 and connection.execute(
@@ -274,7 +260,7 @@ async def send_text(
                     (*member_ids, job_id, job_id),
                 ).fetchone()
             ):
-                raise APIError("umnico", "chat_processing")
+                raise APIError(client.connector_id, "chat_processing")
             if job_id is not None:
                 owner = connection.execute(
                     "SELECT 1 FROM jobs j JOIN messages m ON m.id = j.message_id "
@@ -282,11 +268,11 @@ async def send_text(
                     (job_id, chat_id),
                 ).fetchone()
                 if owner is None or not consultation_is_current(connection, job_id, generation):
-                    raise APIError("umnico", "consultation_superseded")
+                    raise APIError(client.connector_id, "consultation_superseded")
                 if connection.execute(
                     f"SELECT 1 FROM chats WHERE id IN ({placeholders}) AND paused = 1", member_ids
                 ).fetchone():
-                    raise APIError("umnico", "consultation_superseded")
+                    raise APIError(client.connector_id, "consultation_superseded")
             latest = connection.execute(
                 f"SELECT MAX(id) FROM messages WHERE chat_id IN ({placeholders}) "
                 "AND direction = 'incoming' AND imported = 0",
@@ -315,26 +301,14 @@ async def send_text(
         started = monotonic()
         status, error_code, status_code = "unknown", "interrupted", None
         try:
-            await client.send_text(
-                lead_id=route["lead_id"],
-                source_real_id=route["source_real_id"],
-                integration_id=route["integration_id"],
-                text=text,
-                custom_id=request_id,
-            )
+            await client.send(route, text, request_id)
             status, error_code = "sent", None
         except APIError as error:
             error_code, status_code = error.code, error.status_code
             # 5xx, transport failures and malformed successful responses are ambiguous.
             if (
                 status_code is not None and 400 <= status_code < 500 and status_code != 408
-            ) or error.code in {
-                "send_contract_unverified",
-                "external_api_disabled",
-                "missing_or_invalid_sender",
-                "missing_or_invalid_api_key",
-                "invalid_messaging_identifier",
-            }:
+            ) or error.definitely_not_sent:
                 status = "failed"
         finally:
             with connection:
@@ -354,11 +328,12 @@ async def send_text(
                     connection,
                     "send_text",
                     int((monotonic() - started) * 1000),
+                    service=client.connector_id,
                     status_code=status_code,
                     error_code=error_code,
                 )
         if result["status"] == "sent":
-            logger.info("Отправка: сообщение принято Umnico.")
+            logger.info("Отправка: сообщение принято коннектором.")
         else:
             logger.warning("Отправка завершена со статусом {}.", result["status"])
         return result

@@ -169,7 +169,9 @@ def test_creation_is_not_retried_on_unknown_result(case: str) -> None:
     assert calls == ["GET", "POST"]
 
 
-def test_registration_waits_for_readiness_and_hides_callback(capsys: pytest.CaptureFixture) -> None:
+def test_registration_waits_for_readiness_and_hides_callback(
+    tmp_path, capsys: pytest.CaptureFixture
+) -> None:
     server = SimpleNamespace(started=False, should_exit=False)
     calls = []
 
@@ -188,6 +190,25 @@ def test_registration_waits_for_readiness_and_hides_callback(capsys: pytest.Capt
         )
 
     async def run() -> None:
+        from ai_consultant_bot.connectors.registry import ConnectorRegistry
+        from ai_consultant_bot.connectors.umnico.definition import definition
+        from ai_consultant_bot.storage import initialize_database, open_database
+
+        settings = Settings(
+            database_path=tmp_path / "test.sqlite3",
+            umnico_enabled=True,
+            umnico_api_key="synthetic-key",
+            webhook_token="synthetic-hook",
+            public_base_url="https://current.example.org",
+        )
+        with open_database(settings.database_path, timeout=1) as db:
+            initialize_database(db, settings)
+        registry = ConnectorRegistry(
+            settings, [definition(settings, transport=httpx.MockTransport(handler))]
+        )
+        server.config = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(connectors=registry))
+        )
         task = asyncio.create_task(
             register_when_ready(
                 server,
@@ -200,6 +221,7 @@ def test_registration_waits_for_readiness_and_hides_callback(capsys: pytest.Capt
         assert calls == []
         server.started = True
         await task
+        await registry.aclose()
 
     asyncio.run(run())
     captured = capsys.readouterr()

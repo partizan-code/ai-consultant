@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 
 import httpx
 import uvicorn
@@ -10,17 +11,17 @@ from loguru import logger
 
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings, load_settings
+from ai_consultant_bot.connectors.catalog import needs_public_url
 from ai_consultant_bot.logging_config import configure_logging
-from ai_consultant_bot.umnico import UmnicoClient
 from ai_consultant_bot.web import create_app
 from ai_consultant_bot.webhooks import build_webhook_url
 
 
-def prompt_tunnel_url(token: str) -> str:
+def prompt_tunnel_url() -> str:
     while True:
         value = input("Текущий HTTPS-адрес туннеля tuna (без пути): ").strip()
         try:
-            build_webhook_url(value, token)
+            build_webhook_url(value, "validation")
         except ValueError:
             print("Укажите публичный HTTPS-адрес вида https://your-tunnel.example.com")
         else:
@@ -39,12 +40,7 @@ async def register_when_ready(
             if server.should_exit:
                 raise RuntimeError("Server did not start")
             await asyncio.sleep(0.05)
-    async with UmnicoClient(settings, transport=transport) as client:
-        result = await client.ensure_webhook(webhook_url)
-    if result.created:
-        logger.info("Webhook создан, ID {}.", result.webhook_id)
-    else:
-        logger.info("Webhook уже зарегистрирован, ID {}.", result.webhook_id)
+    await server.config.app.state.connectors.register_enabled()
 
 
 async def serve_backend(server: uvicorn.Server) -> None:
@@ -59,14 +55,10 @@ async def serve_backend(server: uvicorn.Server) -> None:
 
 async def run_application(settings: Settings, tunnel_url: str | None = None) -> int:
     """Run the server before registering its callback; stop cleanly on failure."""
-    webhook_url = (
-        build_webhook_url(tunnel_url or settings.public_base_url, settings.webhook_token)
-        if settings.register_webhook and settings.external_apis_enabled
-        else None
-    )
+    public_url = tunnel_url or settings.public_base_url
     server = uvicorn.Server(
         uvicorn.Config(
-            create_app(settings),
+            create_app(replace(settings, public_base_url=public_url)),
             host=settings.server_host,
             port=settings.server_port,
             access_log=False,
@@ -76,8 +68,8 @@ async def run_application(settings: Settings, tunnel_url: str | None = None) -> 
     )
     server_task = asyncio.create_task(serve_backend(server))
     registration_task = (
-        asyncio.create_task(register_when_ready(server, settings, webhook_url))
-        if webhook_url is not None
+        asyncio.create_task(register_when_ready(server, settings, public_url))
+        if settings.external_apis_enabled
         else None
     )
     try:
@@ -123,18 +115,11 @@ def main(settings: Settings | None = None, tunnel_url: str | None = None) -> int
         logger.error("Не удалось загрузить конфигурацию: проверьте файл настроек и окружение.")
         return 1
     configure_logging(settings.log_level)
-    if settings.external_apis_enabled and (
-        not settings.webhook_token or not (settings.umnico_login or settings.umnico_api_key)
-    ):
-        logger.error("Заполните WEBHOOK_TOKEN и учётные данные Umnico в .env.")
-        return 1
     try:
-        if settings.webhook_token:
-            build_webhook_url("https://tunnel.example.com", settings.webhook_token)
-        if settings.register_webhook and settings.external_apis_enabled:
+        if needs_public_url(settings) and settings.external_apis_enabled:
             tunnel_url = tunnel_url or settings.public_base_url
             if not tunnel_url:
-                tunnel_url = prompt_tunnel_url(settings.webhook_token)
+                tunnel_url = prompt_tunnel_url()
         return asyncio.run(run_application(settings, tunnel_url))
     except (EOFError, KeyboardInterrupt):
         logger.info("Запуск остановлен пользователем.")

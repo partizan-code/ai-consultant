@@ -20,6 +20,7 @@ from ai_consultant_bot.panel_startup import main
 def backend(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     state = SimpleNamespace(
         settings={"model": "chosen/model"},
+        connectors=[],
         paused=True,
         suggestion_text="Ответ",
         suggestion_failure=False,
@@ -46,6 +47,20 @@ def backend(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         state.calls.append((method, path, payload))
         if state.failure:
             raise PanelError("Синтетический backend недоступен")
+        if path.startswith("connectors/") and method == "PUT":
+            connector = state.connectors[0]
+            assert payload["revision"] == connector["revision"]
+            connector["revision"] += 1
+            connector["active"] = connector["enabled"] = payload["enabled"]
+            for item in connector["fields"]:
+                if item["name"] in payload["values"]:
+                    if item["kind"] == "secret":
+                        item["configured"] = bool(payload["values"][item["name"]])
+                    else:
+                        item["value"] = payload["values"][item["name"]]
+            return connector
+        if path == "connectors":
+            return {"items": state.connectors}
         if path == "settings":
             if method == "PUT":
                 state.settings = payload
@@ -64,8 +79,18 @@ def backend(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             return {
                 "chat": {
                     "paused": state.paused,
-                    "instagram_username": next(
-                        chat.get("instagram_username")
+                    "profile_label": "Instagram",
+                    "profile_url": next(
+                        (
+                            "https://www.instagram.com/" + chat["profile_username"] + "/"
+                            for chat in state.chats
+                            if chat["id"] == int(path.rsplit("/", 1)[1])
+                            and chat.get("profile_username")
+                        ),
+                        None,
+                    ),
+                    "profile_username": next(
+                        chat.get("profile_username")
                         for chat in state.chats
                         if chat["id"] == int(path.rsplit("/", 1)[1])
                     ),
@@ -122,7 +147,8 @@ def panel(*, page_size: int = 50) -> AppTest:
     return AppTest.from_string(
         "from ai_consultant_bot.panel import render_panel\n"
         "from ai_consultant_bot.config import Settings\n"
-        f"render_panel(Settings(admin_token='synthetic-admin', panel_page_size={page_size}))\n"
+        f"render_panel(Settings(admin_token='synthetic-admin', panel_page_size={page_size}))\n",
+        default_timeout=10,
     ).run(timeout=30)
 
 
@@ -505,7 +531,7 @@ def test_panel_http_errors_are_safe(status: int) -> None:
                 409,
                 json={"error_code": "invalid_history_response", "detail": "private-body"},
             ),
-            "Umnico вернул неожиданный формат ответа",
+            "Коннектор вернул неожиданный формат ответа",
         ),
         (httpx.Response(409, json={"error_code": "private-code"}), "разделе «Состояние»"),
         (httpx.Response(409, json={"error_code": ["private-code"]}), "разделе «Состояние»"),
@@ -787,7 +813,7 @@ def test_chat_tabs_follow_pagination(backend: SimpleNamespace) -> None:
 def test_chat_title_uses_login_instead_of_account_or_lead_name(
     backend: SimpleNamespace, username: str | None, title: str
 ) -> None:
-    backend.chats[0]["instagram_username"] = username
+    backend.chats[0]["profile_username"] = username
     backend.chats[0]["account_name"] = "Старое имя аккаунта"
     app = panel()
     assert not app.exception
@@ -807,7 +833,7 @@ def test_chat_title_uses_login_instead_of_account_or_lead_name(
 
 
 def test_login_title_refresh_does_not_request_display_name(backend: SimpleNamespace) -> None:
-    backend.chats[0]["instagram_username"] = "partizan_code"
+    backend.chats[0]["profile_username"] = "partizan_code"
     app = panel()
     # A running Streamlit session may still contain state from the old lookup.
     app.session_state["profile_error_1"] = "Имя аккаунта недоступно"
@@ -917,7 +943,7 @@ def test_timer_updates_chat_list_without_switching_or_resetting_reply(
     app = panel(page_size=1)
     app.session_state["manual_text_1_0"] = "Набираемый ответ"
     app.run()
-    backend.chats.insert(0, {**backend.chats[0], "id": 2, "instagram_username": "new_client"})
+    backend.chats.insert(0, {**backend.chats[0], "id": 2, "profile_username": "new_client"})
     backend.calls.clear()
     timer.active = True
     app.run()
@@ -1134,3 +1160,45 @@ def test_timer_preserves_editor_without_generating_suggestion(
     assert not any(path.endswith("/suggestion") for _, path, _ in backend.calls)
     assert app.session_state["manual_text_1_0"] == "Набираемый ответ"
     assert not backend.attempts
+
+
+def test_connector_settings_keep_secret_blank_and_save_without_revealing_it(backend):
+    backend.connectors = [
+        {
+            "id": "example",
+            "label": "Example",
+            "revision": 0,
+            "enabled": False,
+            "active": False,
+            "error_code": None,
+            "fields": [
+                {"name": "token", "label": "Секрет", "kind": "secret", "configured": True},
+                {
+                    "name": "timeout",
+                    "label": "Тайм-аут",
+                    "kind": "int",
+                    "value": 10,
+                    "minimum": 1,
+                    "maximum": 60,
+                },
+            ],
+        }
+    ]
+    app = panel()
+    app.radio(key="panel_section").set_value("Настройки").run()
+    assert not app.exception
+    assert app.text_input(key="connector_example_0_token").value == ""
+    app.checkbox(key="connector_example_0_enabled").set_value(True)
+    app.number_input(key="connector_example_0_timeout").set_value(15)
+    button(app, "Сохранить коннектор").click().run()
+    assert not app.exception
+    saved = [
+        payload
+        for method, path, payload in backend.calls
+        if method == "PUT" and path == "connectors/example"
+    ]
+    assert saved == [{"revision": 0, "enabled": True, "values": {"timeout": 15}}]
+    app.text_input(key="connector_example_1_token").set_value("synthetic-new-secret")
+    button(app, "Сохранить коннектор").click().run()
+    assert not app.exception
+    assert app.text_input(key="connector_example_2_token").value == ""

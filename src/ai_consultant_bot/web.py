@@ -27,8 +27,11 @@ from ai_consultant_bot.admin import (
 )
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
+from ai_consultant_bot.connectors.catalog import definitions as builtin_definitions
+from ai_consultant_bot.connectors.registry import ConnectorDefinition, ConnectorRegistry
 from ai_consultant_bot.knowledge import KnowledgeBase, KnowledgeLimitError
 from ai_consultant_bot.messaging import (
+    get_chat_route,
     import_conversation_history,
     ingest_event,
     send_text,
@@ -37,7 +40,6 @@ from ai_consultant_bot.model_sandbox import ModelDialogue, load_model_settings
 from ai_consultant_bot.openrouter import OpenRouterClient
 from ai_consultant_bot.processing import generate_suggestion, run_worker
 from ai_consultant_bot.storage import initialize_database, open_database, recover_interrupted_jobs
-from ai_consultant_bot.umnico import UmnicoClient
 
 
 async def read_payload(request: Request, limit: int) -> Any:
@@ -52,7 +54,12 @@ async def read_payload(request: Request, limit: int) -> Any:
         raise HTTPException(400, "Invalid JSON") from None
 
 
-def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
+def create_app(
+    settings: Settings,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+    connector_definitions: list[ConnectorDefinition] | None = None,
+) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         with open_database(settings.database_path, timeout=settings.database_timeout) as connection:
@@ -68,15 +75,20 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
                 "База знаний не загружена; консультации доступны без сведений о товарах."
             )
         app.state.knowledge = knowledge
-        async with (
-            UmnicoClient(settings, transport=transport) as client,
-            OpenRouterClient(settings, transport=transport) as openrouter,
-        ):
-            app.state.umnico = client
+        connectors = ConnectorRegistry(
+            settings,
+            connector_definitions
+            if connector_definitions is not None
+            else builtin_definitions(settings, transport=transport),
+        )
+        app.state.connectors = connectors
+        async with OpenRouterClient(settings, transport=transport) as openrouter:
             app.state.openrouter = openrouter
             worker = None
             if settings.openrouter_api_key and settings.external_apis_enabled:
-                worker = asyncio.create_task(run_worker(settings, knowledge, openrouter, client))
+                worker = asyncio.create_task(
+                    run_worker(settings, knowledge, openrouter, connectors)
+                )
                 logger.info("Обработчик консультаций запущен.")
             else:
                 logger.warning("Обработчик консультаций выключен; задания остаются в очереди.")
@@ -87,6 +99,7 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
                     worker.cancel()
                     with suppress(asyncio.CancelledError):
                         await worker
+                await connectors.aclose()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -130,6 +143,25 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         except ValueError:
             raise HTTPException(400, "Invalid model identifier") from None
 
+    @app.get("/admin/connectors", dependencies=[Depends(require_admin)])
+    def list_connectors(request: Request) -> dict[str, Any]:
+        registry = request.app.state.connectors
+        return {"items": [registry.describe(key) for key in registry.entries]}
+
+    @app.get("/admin/connectors/{connector_id}", dependencies=[Depends(require_admin)])
+    def connector_details(connector_id: str, request: Request) -> dict[str, Any]:
+        return request.app.state.connectors.describe(connector_id)
+
+    @app.put("/admin/connectors/{connector_id}", dependencies=[Depends(require_admin)])
+    async def configure_connector(connector_id: str, request: Request) -> dict[str, Any]:
+        payload = await read_payload(request, settings.webhook_max_bytes)
+        if not isinstance(payload, dict):
+            raise HTTPException(400, "Invalid connector settings")
+        try:
+            return await request.app.state.connectors.update(connector_id, payload)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+
     @app.get("/admin/chats", dependencies=[Depends(require_admin)])
     def chats(offset: int = Query(default=0, ge=0)) -> dict[str, Any]:
         return list_chats(settings, offset)
@@ -159,9 +191,6 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
                     register_webhook=False,
                     openrouter_api_key=model_settings.openrouter_api_key,
                     openrouter_proxy_url=model_settings.openrouter_proxy_url,
-                    umnico_login="",
-                    umnico_password="",
-                    umnico_api_key="",
                 )
             except (OSError, ValueError):
                 raise HTTPException(503, "Test model configuration is unavailable") from None
@@ -172,7 +201,7 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
             dialogue.restore(payload["state"])
         except ValueError:
             raise HTTPException(400, "Invalid test dialogue state") from None
-        # This route never creates chat rows, jobs or a Umnico sending path.
+        # This route never creates chat rows, jobs or a channel sending path.
         if settings.external_apis_enabled:
             reply = await dialogue.reply(payload["text"], request.app.state.openrouter)
         else:
@@ -234,35 +263,39 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         logger.info("База знаний обновлена: документов — {}.", count)
         return {"documents": count}
 
-    @app.post("/webhooks/umnico/{token}")
-    async def webhook(token: str, request: Request) -> dict[str, str]:
-        # URL capability until Umnico's signing contract is known. Disable access logs.
-        if not settings.webhook_token:
-            logger.warning("Webhook отклонён: токен приёма не настроен (HTTP 503).")
-            raise HTTPException(503, "Webhook token is not configured")
-        if not secrets.compare_digest(token.encode(), settings.webhook_token.encode()):
-            logger.warning("Webhook отклонён: неверный токен (HTTP 401).")
-            raise HTTPException(401, "Unauthorized")
+    @app.post("/webhooks/{connector_id}/{token}")
+    async def webhook(connector_id: str, token: str, request: Request) -> dict[str, str]:
+        # Passive reception stays available while disabled: preserve incoming data
+        # and late receipts. Only outbound I/O and queue processing are stopped.
         try:
-            payload = await read_payload(request, settings.webhook_max_bytes)
+            adapter = request.app.state.connectors.client(connector_id)
+            adapter.authenticate_webhook(token)
+        except APIError as error:
+            logger.warning("Webhook отклонён: ошибка авторизации (HTTP {}).", error.status_code)
+            raise HTTPException(error.status_code or 401, error.code) from None
+        try:
+            payload = await read_payload(request, adapter.webhook_max_bytes)
+            event = adapter.parse_event(payload)
+            result = await run_in_threadpool(ingest_event, settings, event)
+        except ValueError:
+            logger.warning("Webhook отклонён: некорректная структура события (HTTP 400).")
+            raise HTTPException(400, "Invalid channel event") from None
         except HTTPException as error:
             logger.warning(
                 "Webhook отклонён: некорректное тело запроса (HTTP {}).", error.status_code
             )
             raise
-        try:
-            result = await run_in_threadpool(ingest_event, settings, payload)
-        except ValueError:
-            logger.warning("Webhook отклонён: некорректная структура события (HTTP 400).")
-            raise HTTPException(400, "Invalid Umnico event") from None
         return {"status": result}
 
     @app.post("/admin/chats/{chat_id}/import-history", dependencies=[Depends(require_admin)])
     async def history(chat_id: int, request: Request) -> dict[str, int]:
         try:
+            route = await run_in_threadpool(get_chat_route, settings, chat_id)
+            registry = request.app.state.connectors
+            connector = registry.client(route["connector_id"])
             return {
                 "imported": await import_conversation_history(
-                    settings, request.app.state.umnico, chat_id
+                    settings, connector, chat_id, registry=registry
                 )
             }
         except LookupError:
@@ -279,13 +312,33 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         ):
             raise HTTPException(400, "Text and request_id are required")
         try:
-            result = await send_text(
-                settings,
-                request.app.state.umnico,
-                chat_id=chat_id,
-                text=payload["text"],
-                request_id=payload["request_id"],
-            )
+            # Replays return durable state even after disabling the connection.
+            if (
+                not payload["text"].strip()
+                or not payload["request_id"].strip()
+                or payload["request_id"].startswith("consultation:")
+            ):
+                raise ValueError("Invalid send request")
+            route = await run_in_threadpool(get_chat_route, settings, chat_id)
+            with open_database(settings.database_path, timeout=settings.database_timeout) as db:
+                previous = db.execute(
+                    "SELECT * FROM outgoing_attempts WHERE request_id = ?", (payload["request_id"],)
+                ).fetchone()
+            if previous is not None:
+                if previous["chat_id"] != chat_id or previous["text"] != payload["text"]:
+                    raise ValueError("Conflicting request ID")
+                result = dict(previous)
+            else:
+                async with request.app.state.connectors.operation(
+                    route["connector_id"]
+                ) as connector:
+                    result = await send_text(
+                        settings,
+                        connector,
+                        chat_id=chat_id,
+                        text=payload["text"],
+                        request_id=payload["request_id"],
+                    )
         except LookupError:
             raise HTTPException(404, "Chat not found") from None
         except ValueError:

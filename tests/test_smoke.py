@@ -14,7 +14,9 @@ from ai_consultant_bot.config import Settings
 
 @pytest.fixture
 def settings() -> Settings:
-    return Settings(umnico_api_key="synthetic-key", webhook_token="synthetic-hook")
+    return Settings(
+        umnico_enabled=True, umnico_api_key="synthetic-key", webhook_token="synthetic-hook"
+    )
 
 
 def test_main_loads_settings_and_prompts_without_cli(
@@ -43,7 +45,10 @@ def test_main_accepts_programmatic_parameters(
 
 def test_main_rejects_missing_credentials_without_io(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("Unexpected prompt"))
-    assert startup.main(Settings()) == 1
+    run = AsyncMock(return_value=0)
+    monkeypatch.setattr(startup, "run_application", run)
+    assert startup.main(Settings()) == 0
+    run.assert_awaited_once_with(Settings(), None)
 
 
 def test_production_uses_configured_origin_without_prompt(
@@ -103,9 +108,7 @@ def test_startup_without_registration_still_runs_server(
             served.append(True)
 
     monkeypatch.setattr(startup.uvicorn, "Server", Server)
-    monkeypatch.setattr(
-        startup, "register_when_ready", lambda *args: pytest.fail("Unexpected registration")
-    )
+    monkeypatch.setattr(startup, "register_when_ready", AsyncMock())
     assert asyncio.run(startup.run_application(settings)) == 0
     assert served == [True]
 
@@ -162,7 +165,7 @@ def test_server_precedes_registration_and_stops_cleanly(
     async def register(server: Server, current: Settings, url: str) -> None:
         assert server.started
         assert current is settings
-        assert url == "https://current.example.org/webhooks/umnico/synthetic-hook"
+        assert url == "https://current.example.org"
         if failure:
             raise APIError("umnico", "timeout")
         server.should_exit = True

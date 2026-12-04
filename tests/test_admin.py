@@ -11,8 +11,8 @@ import pytest
 
 from ai_consultant_bot.admin import chat_detail, list_chats, service_status, set_pause
 from ai_consultant_bot.config import Settings
+from ai_consultant_bot.connectors.umnico import ingest_event
 from ai_consultant_bot.knowledge import KnowledgeBase
-from ai_consultant_bot.messaging import ingest_event
 from ai_consultant_bot.openrouter import OpenRouterClient
 from ai_consultant_bot.processing import generate_suggestion, process_next_job
 from ai_consultant_bot.storage import (
@@ -30,6 +30,8 @@ HEADERS = {"Authorization": "Bearer synthetic-admin"}
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     settings = Settings(
+        umnico_enabled=True,
+        register_webhook=False,
         database_path=tmp_path / "test.sqlite3",
         knowledge_base_path=tmp_path / "knowledge",
         admin_token="synthetic-admin",
@@ -236,11 +238,11 @@ def test_instagram_profile_does_not_replace_lead_name(settings: Settings) -> Non
     async def run():
         async with api(settings) as client:
             listing = (await client.get("/admin/chats", headers=HEADERS)).json()["items"][0]
-            assert listing["instagram_username"] == "anna.instagram"
+            assert listing["profile_username"] == "anna.instagram"
             assert listing["name"] == "Анна"
             assert "account_name" not in listing
             detail = (await client.get("/admin/chats/1", headers=HEADERS)).json()
-            assert detail["chat"]["instagram_username"] == "anna.instagram"
+            assert detail["chat"]["profile_username"] == "anna.instagram"
             assert detail["lead"]["name"] == "Анна"
 
     asyncio.run(run())
@@ -487,7 +489,7 @@ def test_one_conversation_keeps_routes_and_sends_manual_reply_in_direct(
     listing = list_chats(settings)
     assert listing["total"] == 1
     item = listing["items"][0]
-    assert item["id"] == 1 and item["instagram_username"] == "customer"
+    assert item["id"] == 1 and item["profile_username"] == "customer"
     assert set(item["source_types"].split(",")) == {"message", "comment"}
     detail = chat_detail(settings, 1)
     assert detail == chat_detail(settings, 2)  # Old source links open the same conversation.

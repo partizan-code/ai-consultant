@@ -37,7 +37,7 @@ def test_settings_survive_reinitialization_and_reopening(tmp_path: Path) -> None
 def test_deduplication_and_different_sources(tmp_path: Path) -> None:
     with open_database(tmp_path / "test.sqlite3", timeout=1) as connection:
         initialize_database(connection, Settings())
-        key = ChatKey("account", "lead", "integration", "message", "source")
+        key = ChatKey("account", "lead", "integration", "message", "source", "umnico")
         with connection:
             direct = save_chat(connection, key)
             assert save_chat(connection, key) == direct
@@ -62,7 +62,7 @@ def test_partial_lead_updates_preserve_known_fields(tmp_path: Path) -> None:
     with open_database(tmp_path / "test.sqlite3", timeout=1) as connection:
         initialize_database(connection, Settings())
         with connection:
-            chat_id = save_chat(connection, ChatKey("a", "l", "i", "message", "s"))
+            chat_id = save_chat(connection, ChatKey("a", "l", "i", "message", "s", "umnico"))
             save_lead(connection, chat_id, Lead(name="Тест", furniture_type="диван"))
             save_lead(connection, chat_id, Lead(city="Минск"))
         lead = connection.execute("SELECT * FROM leads WHERE chat_id = ?", (chat_id,)).fetchone()
@@ -76,7 +76,7 @@ def test_transaction_rollback(tmp_path: Path) -> None:
     with open_database(tmp_path / "test.sqlite3", timeout=1) as connection:
         initialize_database(connection, Settings())
         with pytest.raises(RuntimeError), connection:
-            save_chat(connection, ChatKey("a", "l", "i", "message", "s"))
+            save_chat(connection, ChatKey("a", "l", "i", "message", "s", "umnico"))
             raise RuntimeError("Simulated processing failure")
         assert connection.execute("SELECT COUNT(*) FROM chats").fetchone()[0] == 0
 
@@ -85,7 +85,7 @@ def test_retracted_field_cannot_resurface_from_another_route(tmp_path: Path) -> 
     with open_database(tmp_path / "test.sqlite3", timeout=1) as connection:
         initialize_database(connection, Settings())
         with connection:
-            key = ChatKey("a", "l", "i", "message", "s")
+            key = ChatKey("a", "l", "i", "message", "s", "umnico")
             direct = save_chat(connection, key)
             comment = save_chat(connection, replace(key, source_type="comment"))
             other = save_chat(connection, replace(key, lead_id="other"))
@@ -114,7 +114,7 @@ def test_invalid_retractions_do_not_change_existing_data(tmp_path: Path, field, 
     with open_database(tmp_path / "test.sqlite3", timeout=1) as connection:
         initialize_database(connection, Settings())
         with connection:
-            chat_id = save_chat(connection, ChatKey("a", "l", "i", "message", "s"))
+            chat_id = save_chat(connection, ChatKey("a", "l", "i", "message", "s", "umnico"))
             save_lead(connection, chat_id, Lead(phone="old"))
         with pytest.raises(ValueError), connection:
             save_lead(connection, chat_id, lead, cleared_fields=(field,))
@@ -137,7 +137,7 @@ def test_payment_memory_counts_only_sent_or_uncertain_attempts(
     with open_database(path, timeout=1) as connection:
         initialize_database(connection, Settings())
         with connection:
-            key = ChatKey("a", "l", "i", "message", "s")
+            key = ChatKey("a", "l", "i", "message", "s", "umnico")
             chat_id = save_chat(connection, key)
             comment = save_chat(connection, replace(key, source_type="comment"))
             unrelated = save_chat(connection, replace(key, integration_id="other"))

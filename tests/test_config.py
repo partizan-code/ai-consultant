@@ -120,8 +120,6 @@ def test_explicit_missing_file_raises(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "values",
     [
-        {"umnico_login": "test"},
-        {"umnico_password": "test"},
         {"connect_timeout": 0},
         {"read_timeout": float("nan")},
         {"database_timeout": float("inf")},

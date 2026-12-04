@@ -11,9 +11,9 @@ import pytest
 from ai_consultant_bot.admin import set_pause
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
+from ai_consultant_bot.connectors.umnico import ingest_event
 from ai_consultant_bot.events import parse_event
 from ai_consultant_bot.knowledge import KnowledgeBase
-from ai_consultant_bot.messaging import ingest_event
 from ai_consultant_bot.openrouter import OpenRouterClient
 from ai_consultant_bot.processing import generate_suggestion, process_next_job
 from ai_consultant_bot.storage import (
@@ -342,7 +342,7 @@ def test_generation_errors_do_not_save_lead_or_suggestion(settings: Settings, er
 
     with pytest.raises(asyncio.CancelledError if error == "cancel" else APIError):
         asyncio.run(process(settings, handler))
-    assert rows(settings, "jobs")[0]["status"] == "failed"
+    assert rows(settings, "jobs")[0]["status"] == ("pending" if error == "cancel" else "failed")
     assert rows(settings, "leads") == []
     assert rows(settings, "api_calls")[0]["error_code"]
 

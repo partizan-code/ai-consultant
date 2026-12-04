@@ -79,11 +79,10 @@ def test_staging_accepts_synthetic_events_but_never_sends(tmp_path: Path) -> Non
                     headers=headers,
                     json={"text": "Synthetic", "request_id": "synthetic-send"},
                 )
-                assert response.status_code == 200
-                assert response.json()["status"] == "failed"
-                assert response.json()["error_code"] == "external_api_disabled"
+                assert response.status_code == 409
+                assert response.json()["error_code"] == "connector_disabled"
                 response = await client.post("/admin/chats/1/import-history", headers=headers)
                 assert response.status_code == 409
-                assert response.json()["error_code"] == "external_api_disabled"
+                assert response.json()["error_code"] == "connector_disabled"
 
     asyncio.run(run())

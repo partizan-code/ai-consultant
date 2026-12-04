@@ -17,7 +17,7 @@ from ai_consultant_bot.storage import (
 
 CONVERSATIONS = """
 WITH members AS (
-    SELECT *, MIN(id) OVER (PARTITION BY account_id, lead_id, integration_id) AS conversation_id
+    SELECT *, MIN(id) OVER (PARTITION BY connector_id, account_id, lead_id, integration_id) AS conversation_id
     FROM chats
 )
 """
@@ -44,9 +44,9 @@ def list_chats(settings: Settings, offset: int = 0) -> dict[str, Any]:
     with open_database(settings.database_path, timeout=settings.database_timeout) as connection:
         connection.execute("BEGIN")
         rows = connection.execute(
-            CONVERSATIONS + "SELECT c.*, (SELECT p.instagram_username FROM chat_profiles p "
+            CONVERSATIONS + "SELECT c.*, (SELECT p.profile_username FROM chat_profiles p "
             "JOIN members g ON g.id = p.chat_id WHERE g.conversation_id = c.id "
-            "ORDER BY julianday(p.occurred_at) DESC, p.chat_id DESC LIMIT 1) AS instagram_username, "
+            "ORDER BY julianday(p.occurred_at) DESC, p.chat_id DESC LIMIT 1) AS profile_username, "
             "(SELECT text FROM messages m JOIN members g ON g.id = m.chat_id "
             "WHERE g.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_text, "
             "(SELECT GROUP_CONCAT(DISTINCT source_type) FROM members g "
@@ -82,22 +82,27 @@ def chat_detail(settings: Settings, chat_id: int, offset: int = 0) -> dict[str, 
         chat = connection.execute("SELECT * FROM chats WHERE id = ?", (member_ids[0],)).fetchone()
         chat = dict(chat)
         members = connection.execute(
-            f"SELECT id, source_type, paused FROM chats WHERE id IN ({placeholders})", member_ids
+            f"SELECT id, source_type, paused, reply_block_reason FROM chats WHERE id IN ({placeholders})",
+            member_ids,
         ).fetchall()
         chat["paused"] = max(row["paused"] for row in members)
         profile = connection.execute(
-            f"SELECT instagram_username FROM chat_profiles WHERE chat_id IN ({placeholders}) "
+            f"SELECT profile_username, profile_url, profile_label FROM chat_profiles WHERE chat_id IN ({placeholders}) "
             "ORDER BY julianday(occurred_at) DESC, chat_id DESC LIMIT 1",
             member_ids,
         ).fetchone()
-        chat["instagram_username"] = profile[0] if profile else None
-        direct_ids = [row["id"] for row in members if row["source_type"] == "message"]
+        for name in ("profile_username", "profile_url", "profile_label"):
+            chat[name] = profile[name] if profile else None
+        direct_ids = [row["id"] for row in members if row["reply_block_reason"] is None]
         reply_block_reason = (
             None
             if len(direct_ids) == 1
             else "ambiguous_direct_route"
             if direct_ids
-            else "comment_private_reply_unverified"
+            else next(
+                (row["reply_block_reason"] for row in members if row["reply_block_reason"]),
+                "reply_not_supported",
+            )
         )
         messages = connection.execute(
             "SELECT m.*, ctx.post_url, ctx.post_description, ctx.post_owner, "

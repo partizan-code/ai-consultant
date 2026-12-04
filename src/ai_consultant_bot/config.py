@@ -34,6 +34,8 @@ class Settings:
     knowledge_base_path: Path = Path("knowledge_base")
     log_level: str = "INFO"
     default_model: str = "openai/gpt-6.1-sol"
+    # Legacy bootstrap only; saved connector settings take precedence.
+    umnico_enabled: bool = False
     umnico_base_url: str = "https://api.umnico.com"
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     umnico_login: str = field(default="", repr=False)
@@ -113,8 +115,6 @@ class Settings:
                     "OPENROUTER_PROXY_URL must be an HTTP(S) proxy URL "
                     "without path, query or fragment"
                 ) from None
-        if bool(self.umnico_login) != bool(self.umnico_password):
-            raise ValueError("UMNICO_LOGIN and UMNICO_PASSWORD must be set together")
         for name in (
             "connect_timeout",
             "read_timeout",
@@ -221,6 +221,11 @@ def load_settings(
             kwargs[name] = Path(value)
     if value := values.get("AI_CONSULTANT_MODEL_TEST_ENV_FILE", "").strip():
         kwargs["model_test_env_file"] = Path(value)
+    if "UMNICO_ENABLED" in values:
+        value = values["UMNICO_ENABLED"].strip().lower()
+        if value not in {"true", "false"}:
+            raise ValueError("UMNICO_ENABLED must be true or false")
+        kwargs["umnico_enabled"] = value == "true"
     if "REGISTER_WEBHOOK" in values:
         value = values["REGISTER_WEBHOOK"].strip().lower()
         if value not in {"true", "false"}:

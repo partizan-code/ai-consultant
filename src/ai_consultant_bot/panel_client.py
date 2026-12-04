@@ -97,7 +97,7 @@ def admin_request(
                     )
             if isinstance(error, dict) and error.get("error_code") == "invalid_history_response":
                 messages[409] = (
-                    "Не удалось импортировать историю: Umnico вернул неожиданный формат ответа. "
+                    "Не удалось импортировать историю: Коннектор вернул неожиданный формат ответа. "
                     "Диагностика типов полей записана в лог backend."
                 )
             if path == "test-chat/reply" and isinstance(error, dict):

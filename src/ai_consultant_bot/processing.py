@@ -12,6 +12,8 @@ from starlette.concurrency import run_in_threadpool
 
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
+from ai_consultant_bot.connectors.base import MessagingConnector
+from ai_consultant_bot.connectors.registry import ConnectorRegistry
 from ai_consultant_bot.consultation import Consultation, build_prompt, parse_consultation
 from ai_consultant_bot.knowledge import KnowledgeBase
 from ai_consultant_bot.messaging import send_text
@@ -28,14 +30,15 @@ from ai_consultant_bot.storage import (
     save_consultation,
     save_lead,
 )
-from ai_consultant_bot.umnico import UmnicoClient
 
 
-def claim_consultation(settings: Settings) -> tuple[sqlite3.Row, dict] | None:
+def claim_consultation(
+    settings: Settings, connector_ids: list[str] | None = None
+) -> tuple[sqlite3.Row, dict] | None:
     with open_database(settings.database_path, timeout=settings.database_timeout) as connection:
         with connection:
             connection.execute("BEGIN IMMEDIATE")
-            job = claim_next_job(connection)
+            job = claim_next_job(connection, connector_ids)
             if job is None:
                 return None
             if not consultation_is_current(connection, job["id"], job["generation"]):
@@ -50,10 +53,12 @@ def finish_job(settings: Settings, job: sqlite3.Row, status: str) -> None:
             finish_consultation_job(connection, job["id"], status, job["generation"])
 
 
-def finish_interrupted_job(settings: Settings, job: sqlite3.Row) -> None:
+def finish_interrupted_job(
+    settings: Settings, job: sqlite3.Row, *, cancelled: bool = False
+) -> None:
     with open_database(settings.database_path, timeout=settings.database_timeout) as connection:
         with connection:
-            interrupt_consultation(connection, job["id"], job["generation"])
+            interrupt_consultation(connection, job["id"], job["generation"], cancelled=cancelled)
 
 
 async def generate_consultation(
@@ -157,9 +162,13 @@ async def process_next_job(
     settings: Settings,
     knowledge: KnowledgeBase,
     openrouter: OpenRouterClient,
-    umnico: UmnicoClient,
+    connector: MessagingConnector,
+    *,
+    registry: ConnectorRegistry | None = None,
 ) -> bool:
-    claimed = claim_consultation(settings)
+    if registry is not None and connector.connector_id not in registry.enabled_ids:
+        return False
+    claimed = claim_consultation(settings, [connector.connector_id])
     if claimed is None:
         return False
     job, context = claimed
@@ -176,25 +185,38 @@ async def process_next_job(
                     result.lead,
                     cleared_fields=result.cleared_fields,
                 )
-                if paused is not None and (paused or context["source_type"] == "comment"):
+                if paused is not None and (
+                    paused or connector.reply_block_reason(context["source_type"]) is not None
+                ):
                     finish_consultation_job(connection, job["id"], "done", job["generation"])
         if paused is None:
             logger.info("Консультация устарела до сохранения ответа.")
             return True
-        if paused or context["source_type"] == "comment":
+        if paused or connector.reply_block_reason(context["source_type"]) is not None:
             logger.info("Консультация и заявка сохранены.")
             return True
         try:
-            attempt = await send_text(
-                settings,
-                umnico,
-                chat_id=job["chat_id"],
-                text=result.reply,
-                request_id=f"consultation:{job['id']}",
-                job_id=job["id"],
-                generation=job["generation"],
-            )
+
+            async def send(active: MessagingConnector) -> dict:
+                return await send_text(
+                    settings,
+                    active,
+                    chat_id=job["chat_id"],
+                    text=result.reply,
+                    request_id=f"consultation:{job['id']}",
+                    job_id=job["id"],
+                    generation=job["generation"],
+                )
+
+            if registry is None:
+                attempt = await send(connector)
+            else:
+                async with registry.operation(connector.connector_id) as active:
+                    attempt = await send(active)
         except APIError as error:
+            if error.code == "connector_disabled":
+                finish_job(settings, job, "pending")
+                return True
             if error.code == "consultation_superseded":
                 finish_job(settings, job, "done")
                 return True
@@ -202,7 +224,10 @@ async def process_next_job(
         status = attempt["status"]
         finish_job(settings, job, "unknown" if status == "unknown" else "done")
         return True
-    except (Exception, asyncio.CancelledError):
+    except asyncio.CancelledError:
+        finish_interrupted_job(settings, job, cancelled=True)
+        raise
+    except Exception:
         finish_interrupted_job(settings, job)
         raise
 
@@ -211,16 +236,21 @@ async def run_worker(
     settings: Settings,
     knowledge: KnowledgeBase,
     openrouter: OpenRouterClient,
-    umnico: UmnicoClient,
+    connectors: ConnectorRegistry,
 ) -> None:
     while True:
-        try:
-            if await process_next_job(settings, knowledge, openrouter, umnico):
-                await asyncio.sleep(0)
-                continue
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            # Never log exception details, prompts, PII, paths or API response bodies.
-            logger.error("Обработка консультации не выполнена; подробности доступны в SQLite.")
-        await asyncio.sleep(settings.processing_poll_interval)
+        processed = False
+        for connector_id in connectors.enabled_ids:
+            try:
+                processed |= await process_next_job(
+                    settings,
+                    knowledge,
+                    openrouter,
+                    connectors.client(connector_id),
+                    registry=connectors,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.error("Обработка консультации не выполнена; подробности доступны в SQLite.")
+        await asyncio.sleep(0 if processed else settings.processing_poll_interval)

@@ -6,7 +6,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import streamlit as st
@@ -26,7 +26,7 @@ LEAD_LABELS = {
     "purchase_time": "Срок покупки",
 }
 STATUS_LABELS = {
-    "sent": "Принят Umnico",
+    "sent": "Принят каналом",
     "failed": "Ошибка",
     "unknown": "Результат неизвестен — повтор заблокирован",
     "blocked": "Отправка заблокирована",
@@ -307,14 +307,24 @@ def show_chat_data(settings: Settings, chat_id: int, client_card: DeltaGenerator
     with client_card.container(border=False, key="client_card"):
         st.subheader("Карточка клиента")
         with st.container(gap=2):
-            st.caption("Instagram")
-            username = detail["chat"].get("instagram_username")
+            st.caption(detail["chat"].get("profile_label") or "Профиль клиента")
+            username = detail["chat"].get("profile_username")
             if username:
-                profile_url = f"https://www.instagram.com/{quote(username, safe='')}/"
-                st.html(
-                    f'<a href="{profile_url}" target="_blank" rel="noopener noreferrer">'
-                    f"{escape(username)}</a>"
-                )
+                profile_url = detail["chat"].get("profile_url")
+                parsed = urlsplit(profile_url or "")
+                if (
+                    parsed.scheme not in {"http", "https"}
+                    or not parsed.hostname
+                    or parsed.username
+                    or parsed.password
+                ):
+                    st.text(username)
+                    profile_url = None
+                if profile_url:
+                    st.html(
+                        f'<a href="{escape(profile_url, quote=True)}" target="_blank" rel="noopener noreferrer">'
+                        f"{escape(username)}</a>"
+                    )
             else:
                 st.text("—")
         for key, label in LEAD_LABELS.items():
@@ -338,7 +348,7 @@ def show_chat_data(settings: Settings, chat_id: int, client_card: DeltaGenerator
     blocked = detail["reply_block_reason"]
     if blocked:
         if blocked == "ambiguous_direct_route":
-            st.warning("Найдено несколько каналов Direct; маршрут ответа требует уточнения.")
+            st.warning("Найдено несколько каналов для ответа; маршрут требует уточнения.")
         else:
             st.warning("Личный ответ после комментария пока недоступен: " + blocked)
 
@@ -577,7 +587,7 @@ def show_chat_list(settings: Settings) -> None:
 
 
 def chat_title(chat: dict) -> str:
-    return chat.get("instagram_username") or chat["source_id"]
+    return chat.get("profile_username") or chat["source_id"]
 
 
 def show_status(settings: Settings) -> None:
@@ -618,9 +628,69 @@ def show_settings(settings: Settings) -> None:
         if st.form_submit_button("Сохранить настройки"):
             admin_request(settings, "PUT", "settings", {"model": model})
             st.success("Настройки сохранены.")
+    show_connector_settings(settings)
     if st.button("Обновить базу знаний"):
         result = admin_request(settings, "POST", "knowledge/reload")
         st.success(f"База знаний обновлена: документов — {result['documents']}.")
+
+
+def show_connector_settings(settings: Settings) -> None:
+    data = admin_request(settings, "GET", "connectors")
+    st.subheader("Коннекторы")
+    st.caption(
+        "Отключение запрещает внешние операции. Входящие события и поздние подтверждения сохраняются; очередь ждёт включения."
+    )
+    for connector in data["items"]:
+        prefix = f"connector_{connector['id']}_{connector['revision']}"
+        with st.expander(connector["label"]):
+            st.caption("Включён" if connector["active"] else "Отключён")
+            if connector["error_code"]:
+                st.warning(f"Ошибка подключения: {connector['error_code']}")
+            with st.form(prefix):
+                enabled = st.checkbox(
+                    "Включить коннектор", value=connector["enabled"], key=prefix + "_enabled"
+                )
+                values = {}
+                for item in connector["fields"]:
+                    key = prefix + "_" + item["name"]
+                    if item["kind"] == "secret":
+                        value = st.text_input(
+                            item["label"],
+                            value="",
+                            type="password",
+                            key=key,
+                            help="Секрет сохранён. Пустое поле оставляет его без изменений."
+                            if item["configured"]
+                            else "Секрет не задан.",
+                        )
+                        clear = st.checkbox("Удалить: " + item["label"], key=key + "_clear")
+                        if clear or value:
+                            values[item["name"]] = "" if clear else value
+                    elif item["kind"] == "bool":
+                        values[item["name"]] = st.checkbox(
+                            item["label"], value=item["value"], key=key
+                        )
+                    elif item["kind"] in {"int", "float"}:
+                        cast = int if item["kind"] == "int" else float
+                        values[item["name"]] = st.number_input(
+                            item["label"],
+                            value=cast(item["value"]),
+                            min_value=cast(item["minimum"]),
+                            max_value=cast(item["maximum"]),
+                            key=key,
+                        )
+                    else:
+                        values[item["name"]] = st.text_input(
+                            item["label"], value=item["value"], key=key
+                        )
+                if st.form_submit_button("Сохранить коннектор"):
+                    admin_request(
+                        settings,
+                        "PUT",
+                        "connectors/" + connector["id"],
+                        {"revision": connector["revision"], "enabled": enabled, "values": values},
+                    )
+                    st.rerun()
 
 
 def show_settings_updates(settings: Settings) -> None:

@@ -32,11 +32,14 @@ def incoming() -> dict:
 
 def test_webhook_auth_validation_and_deduplication(tmp_path: Path) -> None:
     settings = Settings(
+        umnico_enabled=True,
+        register_webhook=False,
         database_path=tmp_path / "test.sqlite3",
         knowledge_base_path=tmp_path / "knowledge",
         webhook_token="synthetic-hook",
         admin_token="synthetic-admin",
         webhook_max_bytes=4096,
+        umnico_api_key="synthetic-test",
         umnico_history_verified=False,
         umnico_send_verified=False,
     )
@@ -77,8 +80,8 @@ def test_webhook_auth_validation_and_deduplication(tmp_path: Path) -> None:
                 )
                 assert response.json()["status"] == "blocked"
                 assert "synthetic-" not in response.text
-            assert not app.state.umnico._http.is_closed
-        assert app.state.umnico._http.is_closed
+            assert not app.state.connectors.get("umnico").client._http.is_closed
+        assert app.state.connectors.get("umnico").client._http.is_closed
 
     asyncio.run(run())
 
@@ -106,6 +109,8 @@ def test_webhook_logs_results_without_secrets_or_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     settings = Settings(
+        umnico_enabled=False,
+        register_webhook=False,
         database_path=tmp_path / "test.sqlite3",
         knowledge_base_path=tmp_path / "knowledge",
         webhook_token="private-hook",
@@ -159,6 +164,8 @@ def test_webhook_logs_results_without_secrets_or_payload(
 
 def test_history_send_and_outgoing_webhook_through_admin_api(tmp_path: Path) -> None:
     settings = Settings(
+        umnico_enabled=True,
+        register_webhook=False,
         database_path=tmp_path / "test.sqlite3",
         knowledge_base_path=tmp_path / "knowledge",
         umnico_api_key="synthetic-key",
@@ -248,6 +255,8 @@ def test_history_send_and_outgoing_webhook_through_admin_api(tmp_path: Path) -> 
 
 def test_knowledge_limit_error_preserves_snapshot(tmp_path: Path) -> None:
     settings = Settings(
+        umnico_enabled=False,
+        register_webhook=False,
         database_path=tmp_path / "test.sqlite3",
         knowledge_base_path=tmp_path / "knowledge",
         knowledge_max_chars=10,
@@ -278,6 +287,8 @@ def test_knowledge_limit_error_preserves_snapshot(tmp_path: Path) -> None:
 
 def test_worker_lifecycle_and_authenticated_knowledge_reload(tmp_path: Path) -> None:
     settings = Settings(
+        umnico_enabled=False,
+        register_webhook=False,
         database_path=tmp_path / "test.sqlite3",
         knowledge_base_path=tmp_path / "knowledge",
         openrouter_api_key="synthetic-key",
@@ -324,6 +335,9 @@ def test_worker_lifecycle_and_authenticated_knowledge_reload(tmp_path: Path) -> 
                 await asyncio.wait_for(completed.wait(), timeout=2)
                 with open_database(settings.database_path, timeout=1) as connection:
                     assert connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
-        assert app.state.openrouter._http.is_closed and app.state.umnico._http.is_closed
+        assert (
+            app.state.openrouter._http.is_closed
+            and app.state.connectors.get("umnico").client._http.is_closed
+        )
 
     asyncio.run(run())

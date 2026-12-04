@@ -10,7 +10,15 @@ import httpx
 class APIError(Exception):
     """Safe error metadata: never include credentials, response bodies or URLs."""
 
-    def __init__(self, service: str, code: str, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        service: str,
+        code: str,
+        status_code: int | None = None,
+        *,
+        definitely_not_sent: bool = False,
+    ) -> None:
+        self.definitely_not_sent = definitely_not_sent
         self.service = service
         self.code = code
         self.status_code = status_code

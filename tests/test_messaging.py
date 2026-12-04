@@ -12,8 +12,9 @@ import pytest
 
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
+from ai_consultant_bot.connectors.umnico import ingest_event
 from ai_consultant_bot.events import history_timestamp, parse_event
-from ai_consultant_bot.messaging import import_history, ingest_event, resolve_chat_route, send_text
+from ai_consultant_bot.messaging import import_history, resolve_chat_route, send_text
 from ai_consultant_bot.storage import claim_next_job, initialize_database, open_database
 from ai_consultant_bot.umnico import UmnicoClient
 
@@ -177,7 +178,7 @@ def test_instagram_login_is_separate_from_business_and_post_names(
     event["message"]["source"]["name"] = "Название поста"
     event["message"]["preview"] = {"owner": "post_owner"}
     assert ingest_event(settings, event) == "saved"
-    assert rows(settings, "chat_profiles")[0]["instagram_username"] == "customer.name_1"
+    assert rows(settings, "chat_profiles")[0]["profile_username"] == "customer.name_1"
 
 
 @pytest.mark.parametrize("login", [None, "", " ", "@", "not a login", "x" * 31, 123, {}])
@@ -185,17 +186,17 @@ def test_missing_or_invalid_instagram_login_does_not_reject_message(login: objec
     event = incoming()
     event["message"]["sender"] = {"login": login}
     parsed = parse_event(event)
-    assert parsed is not None and parsed.instagram_username is None
+    assert parsed is not None and parsed.profile_username is None
 
 
 def test_outgoing_and_other_channels_do_not_supply_instagram_login() -> None:
     event = incoming()
     event["message"]["sender"] = {"login": "business_account", "type": "instagramV3"}
     event["type"], event["message"]["incoming"] = "message.outgoing", False
-    assert parse_event(event).instagram_username is None
+    assert parse_event(event).profile_username is None
     event["type"], event["message"]["incoming"] = "message.incoming", True
     event["message"]["sa"]["type"] = event["message"]["sender"]["type"] = "vkGroup"
-    assert parse_event(event).instagram_username is None
+    assert parse_event(event).profile_username is None
 
 
 def test_profile_enrichment_on_replay_preserves_route_and_latest_login(settings: Settings) -> None:
@@ -203,13 +204,13 @@ def test_profile_enrichment_on_replay_preserves_route_and_latest_login(settings:
     assert ingest_event(settings, event) == "saved"
     event["message"]["sender"] = {"login": "customer"}
     assert ingest_event(settings, event) == "duplicate"
-    assert rows(settings, "chat_profiles")[0]["instagram_username"] == "customer"
+    assert rows(settings, "chat_profiles")[0]["profile_username"] == "customer"
 
     replay = copy.deepcopy(event)
     replay["leadId"] = 999
     replay["message"]["sender"]["login"] = "wrong_route"
     assert ingest_event(settings, replay) == "duplicate"
-    assert rows(settings, "chat_profiles")[0]["instagram_username"] == "customer"
+    assert rows(settings, "chat_profiles")[0]["profile_username"] == "customer"
     assert len(rows(settings, "chats")) == 1
     assert rows(settings, "jobs") == []
 
@@ -219,9 +220,9 @@ def test_profile_enrichment_on_replay_preserves_route_and_latest_login(settings:
     renamed["message"]["sender"]["login"] = "renamed_customer"
     assert ingest_event(settings, renamed) == "saved"
     assert ingest_event(settings, event) == "duplicate"
-    assert rows(settings, "chat_profiles")[0]["instagram_username"] == "renamed_customer"
+    assert rows(settings, "chat_profiles")[0]["profile_username"] == "renamed_customer"
     assert ingest_event(settings, incoming("without-profile")) == "saved"
-    assert rows(settings, "chat_profiles")[0]["instagram_username"] == "renamed_customer"
+    assert rows(settings, "chat_profiles")[0]["profile_username"] == "renamed_customer"
 
 
 @pytest.mark.parametrize(
@@ -335,7 +336,7 @@ def test_history_backfills_login_from_existing_messages_without_new_jobs(
             assert await import_history(settings, client, 1) == 0
 
     asyncio.run(run())
-    assert rows(settings, "chat_profiles")[0]["instagram_username"] == "customer_from_history"
+    assert rows(settings, "chat_profiles")[0]["profile_username"] == "customer_from_history"
     assert len(rows(settings, "messages")) == 2 and not rows(settings, "jobs")
 
 
