@@ -1,5 +1,6 @@
 """Explicit composition root for the administrative chat and CLI only."""
 
+from ai_consultant_bot.ai_core.decision import DEFAULT_DECISION_SYSTEM_PROMPT, DecisionRouter
 from ai_consultant_bot.ai_core.knowledge import KnowledgeSpecialist
 from ai_consultant_bot.ai_core.legacy import LegacyConsultationAgent
 from ai_consultant_bot.ai_core.orchestrator import MainOrchestrator
@@ -21,6 +22,7 @@ def create_text_orchestrator(
     settings: Settings,
     client: OpenRouterClient,
     support_system_prompt: str = DEFAULT_SUPPORT_SYSTEM_PROMPT,
+    decision_system_prompt: str = DEFAULT_DECISION_SYSTEM_PROMPT,
 ) -> MainOrchestrator:
     registry = AgentRegistry()
     registry.register(LEGACY_CONSULTATION, LegacyConsultationAgent(settings, client))
@@ -31,4 +33,5 @@ def create_text_orchestrator(
         TextWorkflowRouter(),
         ResponseComposer(),
         ResponseValidator(settings),
+        DecisionRouter(settings, client, decision_system_prompt),
     )

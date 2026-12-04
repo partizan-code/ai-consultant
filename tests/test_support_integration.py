@@ -29,6 +29,7 @@ from ai_consultant_bot.storage import (
     save_message,
 )
 from ai_consultant_bot.web import create_app
+from tests.decision_fixtures import decision_completion, is_decision
 
 HEADERS = {"Authorization": "Bearer synthetic-admin"}
 
@@ -65,6 +66,8 @@ def test_support_prompt_applies_without_restart_and_persists_with_session_state(
     def handler(request):
         assert request.url.host == "openrouter.ai"
         body = json.loads(request.content)
+        if is_decision(body):
+            return decision_completion()
         payloads.append(body)
         context = json.loads(body["messages"][1]["content"])
         return completion(
@@ -175,6 +178,8 @@ def test_unvalidated_support_answer_never_leaves_admin_endpoint(
         monkeypatch.setattr(ResponseComposer, "compose", compose)
 
     def handler(request):
+        if is_decision(json.loads(request.content)):
+            return decision_completion(queries=("гарантия",))
         if invalid_composition:
             return completion(
                 {
@@ -249,6 +254,8 @@ def test_shared_text_orchestrator_keeps_concurrent_session_evidence_isolated(tmp
 
         async def handler(request):
             nonlocal started
+            if is_decision(json.loads(request.content)):
+                return decision_completion(queries=("гарантия",))
             context = json.loads(json.loads(request.content)["messages"][1]["content"])
             contexts.append(context)
             started += 1
@@ -296,6 +303,8 @@ def test_cli_service_message_uses_text_workflow_without_database(tmp_path, monke
 
     def handler(request):
         payload = json.loads(request.content)
+        if is_decision(payload):
+            return decision_completion(queries=("гарантия",))
         calls.append(payload)
         assert payload["model"] == "cli/model"
         context = json.loads(payload["messages"][1]["content"])

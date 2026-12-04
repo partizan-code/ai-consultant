@@ -2,39 +2,25 @@
 
 import re
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator, Sequence
 from hashlib import sha256
 from math import log
+from typing import Protocol
 from unicodedata import normalize
 
 from ai_consultant_bot.ai_core.contracts import (
+    AgentError,
     AgentRequest,
     AgentResult,
     AgentStatus,
     Evidence,
     KnowledgeOutput,
 )
+from ai_consultant_bot.ai_core.routing import SUPPORT_PLAN, valid_decision
 from ai_consultant_bot.knowledge import KnowledgeDocument
 
 MAX_RESULTS = 4
 MAX_FRAGMENT_CHARS = 1000
-STOP_WORDS = frozenset(
-    "как какой какая какие сколько где когда можно есть мне меня вас ваш ваша ваши "
-    "это что для или при про под над без после пожалуйста расскажите узнать вы нам "
-    "the what where when how can you your about does with have please".split()
-)
-TOPICS = (
-    ("достав", "delivery"),
-    ("оплат", "платеж", "платит", "payment"),
-    ("рассроч", "installment"),
-    ("кредит", "credit"),
-    ("гарант", "warranty"),
-    ("адрес", "address", "находит", "располож"),
-    ("работ", "откры", "закры", "hours"),
-    ("уход", "ухаж", "care"),
-    ("чист", "clean"),
-    ("сборк", "assembly"),
-)
 
 
 def normalized(text: str) -> str:
@@ -42,26 +28,8 @@ def normalized(text: str) -> str:
 
 
 def terms(text: str) -> set[str]:
-    result = set()
-    text = normalized(text)
-    if re.search(r"\bгде вы\b|\bкак (?:к вам )?добраться\b", text):
-        result.add("адрес")
-    for word in text.split():
-        if word in STOP_WORDS or len(word) < 3:
-            continue
-        topic = next((group[0] for group in TOPICS if word.startswith(group)), None)
-        if topic is not None:
-            result.add(topic)
-            continue
-        # A small deterministic suffix heuristic, not a morphological model.
-        word = re.sub(
-            r"(?:иями|ами|ого|ему|ому|ыми|ими|ах|ях|ов|ев|ой|ый|ий|ая|яя|ое|ее|ие|ые|ия|ии|ию|а|я|ы|и|у|ю|е|о)$",
-            "",
-            word,
-        )
-        if len(word) >= 3:
-            result.add(word)
-    return result
+    # Language-independent lexical prefixes tolerate inflections. No intent/synonym mapping.
+    return {word[:5] for word in normalized(text).split() if len(word) >= 3}
 
 
 def fragments(document: KnowledgeDocument, limit: int) -> Iterator[tuple[str, str]]:
@@ -93,7 +61,7 @@ def fragments(document: KnowledgeDocument, limit: int) -> Iterator[tuple[str, st
 
 
 def search_knowledge(
-    query: str,
+    query: str | Sequence[str],
     documents: tuple[KnowledgeDocument, ...],
     *,
     max_results: int = MAX_RESULTS,
@@ -101,8 +69,9 @@ def search_knowledge(
 ) -> KnowledgeOutput:
     if max_results < 1 or max_fragment_chars < 32:
         raise ValueError("Invalid retrieval limits")
-    wanted = terms(query)
-    if not wanted:
+    queries = (query,) if isinstance(query, str) else tuple(query)
+    planned = [(terms(item), normalized(item)) for item in queries if terms(item)]
+    if not planned:
         return KnowledgeOutput()
     candidates = [
         (document.source, heading, text, terms(text))
@@ -111,15 +80,19 @@ def search_knowledge(
     ]
     frequency = Counter(term for *_, words in candidates for term in words)
     ranked = []
-    phrase = normalized(query)
     for index, (source, heading, text, words) in enumerate(candidates):
-        matches = wanted & words
-        if not matches:
+        scores = []
+        for wanted, phrase in planned:
+            matches = wanted & words
+            if not matches:
+                continue
+            score = sum(1 + log((len(candidates) + 1) / (frequency[word] + 1)) for word in matches)
+            score += len(matches & terms(heading)) * 2
+            score += 3 if phrase and phrase in normalized(text) else 0
+            scores.append(score * len(matches) / len(wanted))
+        if not scores:
             continue
-        score = sum(1 + log((len(candidates) + 1) / (frequency[word] + 1)) for word in matches)
-        score += len(matches & terms(heading)) * 2
-        score += 3 if phrase and phrase in normalized(text) else 0
-        score *= len(matches) / len(wanted)
+        score = max(scores)
         evidence_id = "kb_" + sha256((source + "\0" + text).encode()).hexdigest()[:20]
         ranked.append((score, index, Evidence(evidence_id, source, text, score)))
     ranked.sort(key=lambda item: (-item[0], item[1]))
@@ -131,14 +104,30 @@ def search_knowledge(
     return KnowledgeOutput(tuple(selected.values()))
 
 
+class KnowledgeRetriever(Protocol):
+    def retrieve(
+        self, queries: tuple[str, ...], documents: tuple[KnowledgeDocument, ...]
+    ) -> KnowledgeOutput: ...
+
+
+class LocalKnowledgeRetriever:
+    def retrieve(
+        self, queries: tuple[str, ...], documents: tuple[KnowledgeDocument, ...]
+    ) -> KnowledgeOutput:
+        return search_knowledge(queries, documents)
+
+
 class KnowledgeSpecialist:
-    def __init__(
-        self,
-        search: Callable[[str, tuple[KnowledgeDocument, ...]], KnowledgeOutput] = search_knowledge,
-    ) -> None:
-        self._search = search
+    def __init__(self, retriever: KnowledgeRetriever | None = None) -> None:
+        self._retriever = retriever if retriever is not None else LocalKnowledgeRetriever()
 
     async def execute(self, request: AgentRequest) -> AgentResult:
+        decision = request.routing_decision
+        if not valid_decision(decision) or decision.workflow_id != SUPPORT_PLAN.workflow_id:
+            return AgentResult(
+                AgentStatus.FAILED, error=AgentError("ai_core", "missing_routing_decision")
+            )
         return AgentResult(
-            AgentStatus.SUCCESS, self._search(request.message, request.business.knowledge)
+            AgentStatus.SUCCESS,
+            self._retriever.retrieve(decision.knowledge_queries, request.business.knowledge),
         )

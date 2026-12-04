@@ -13,6 +13,7 @@ from ai_consultant_bot.config import Settings, load_settings
 from ai_consultant_bot.model_sandbox_panel import empty_test_state
 from ai_consultant_bot.storage import open_database
 from ai_consultant_bot.web import create_app
+from tests.decision_fixtures import decision_completion, is_decision
 
 
 def sandbox_settings(tmp_path, **kwargs) -> Settings:
@@ -58,6 +59,8 @@ def test_production_test_chat_uses_selected_model_and_loaded_knowledge_without_c
     prompts = []
 
     def handler(request):
+        if is_decision(json.loads(request.content)):
+            return decision_completion(workflow="legacy_consultation")
         assert request.url.host == "openrouter.ai", "Test chat must never call Umnico"
         assert request.headers["Authorization"] == "Bearer synthetic-production-key"
         prompts.append(json.loads(request.content))
@@ -129,6 +132,8 @@ def test_staging_test_chat_requires_explicit_file_and_never_enables_umnico(
     requests = []
 
     def handler(request):
+        if is_decision(json.loads(request.content)):
+            return decision_completion(workflow="legacy_consultation")
         assert enabled
         assert request.url.host == "openrouter.ai"
         assert request.headers["Authorization"] == "Bearer synthetic-test-key"
@@ -170,6 +175,8 @@ def test_admin_test_chat_rejects_unvalidated_composition(tmp_path, monkeypatch) 
     calls = []
 
     def handler(request):
+        if is_decision(json.loads(request.content)):
+            return decision_completion(workflow="legacy_consultation")
         assert request.url.host == "openrouter.ai"
         calls.append(request)
         return completion("Ответ.", {"city": "Минск"})
@@ -265,6 +272,11 @@ def test_test_chat_trace_is_request_local_and_does_not_expose_payloads(tmp_path,
     selected_sources = []
 
     def handler(request):
+        if is_decision(json.loads(request.content)):
+            return decision_completion(
+                workflow="legacy_consultation" if kind == "legacy" else "knowledge_support",
+                queries=("доставка",),
+            )
         if kind == "legacy":
             return completion("private-reply-marker")
         body = json.loads(request.content)
@@ -343,6 +355,7 @@ def test_test_chat_trace_is_request_local_and_does_not_expose_payloads(tmp_path,
             "legacy_consultation" if kind == "legacy" else "knowledge_support"
         )
         assert [step["stage"] for step in trace["steps"]] == [
+            "decision",
             "routing",
             *agents,
             "composition",
@@ -364,6 +377,8 @@ def test_test_chat_trace_is_request_local_and_does_not_expose_payloads(tmp_path,
         ]
         assert [(event["extra"]["stage"], event["extra"]["status"]) for event in events] == [
             ("request", "started"),
+            ("decision", "started"),
+            ("decision", "success"),
             ("routing", "started"),
             ("routing", "success"),
             *[
@@ -400,6 +415,8 @@ def test_failed_test_chat_logs_request_and_stages_without_unvalidated_text(
         )
 
     def handler(request):
+        if is_decision(json.loads(request.content)):
+            return decision_completion(workflow="legacy_consultation")
         if failure == "provider":
             return httpx.Response(503, text="private-provider-body")
         if failure == "format":

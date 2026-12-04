@@ -52,6 +52,32 @@ class RequestMetadata:
 
 
 @dataclass(frozen=True)
+class RoutingDecision:
+    intent: Literal["information", "service", "sales", "product", "mixed", "ambiguous"]
+    workflow_id: Literal["knowledge_support", "legacy_consultation"]
+    knowledge_queries: tuple[str, ...]
+    needs_clarification: bool
+    reason_code: Literal[
+        "information_question",
+        "service_question",
+        "sales_request",
+        "product_question",
+        "mixed_request",
+        "unclear_request",
+        "context_followup",
+        "clarification_required",
+        "decision_error",
+    ]
+
+
+@dataclass(frozen=True)
+class DecisionResult:
+    decision: RoutingDecision
+    completion_received: bool = False
+    error_code: str | None = None
+
+
+@dataclass(frozen=True)
 class AgentRequest:
     """History is the bounded prompt snapshot, including the current incoming message."""
 
@@ -65,6 +91,7 @@ class AgentRequest:
     conversation_id: str | None = None
     session_generation: int = 0
     previous_results: tuple[StepResult, ...] = ()
+    routing_decision: RoutingDecision | None = None
 
 
 @dataclass(frozen=True)
@@ -181,6 +208,7 @@ class OrchestrationResult:
     conversation_id: str | None = None
     session_id: str | None = None
     session_generation: int = 0
+    routing: DecisionResult | None = None
 
     @property
     def consultation(self) -> Consultation | None:

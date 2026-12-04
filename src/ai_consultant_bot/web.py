@@ -136,8 +136,23 @@ def create_app(
         if (
             not isinstance(payload, dict)
             or not payload
-            or not set(payload) <= {"model", "support_system_prompt"}
-            or any(not isinstance(value, str) for value in payload.values())
+            or not set(payload)
+            <= {
+                "model",
+                "decision_model",
+                "support_model",
+                "decision_max_tokens",
+                "decision_system_prompt",
+                "support_system_prompt",
+            }
+            or any(
+                (
+                    type(value) is not int
+                    if key == "decision_max_tokens"
+                    else not isinstance(value, str)
+                )
+                for key, value in payload.items()
+            )
         ):
             raise HTTPException(400, "Invalid settings")
         try:
@@ -197,11 +212,18 @@ def create_app(
             except (OSError, ValueError):
                 raise HTTPException(503, "Test model configuration is unavailable") from None
         selected = await run_in_threadpool(read_settings, settings)
-        test_settings = replace(test_settings, default_model=selected["model"])
+        test_settings = replace(
+            test_settings,
+            default_model=selected["model"],
+            decision_model=selected["decision_model"],
+            support_model=selected["support_model"],
+            decision_max_tokens=selected["decision_max_tokens"],
+        )
         dialogue = ModelDialogue(
             test_settings,
             knowledge=request.app.state.knowledge.documents,
             support_system_prompt=selected["support_system_prompt"],
+            decision_system_prompt=selected["decision_system_prompt"],
         )
         try:
             dialogue.restore(payload["state"])

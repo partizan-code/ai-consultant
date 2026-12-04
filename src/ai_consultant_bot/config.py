@@ -34,6 +34,10 @@ class Settings:
     knowledge_base_path: Path = Path("knowledge_base")
     log_level: str = "INFO"
     default_model: str = "openai/gpt-6.1-sol"
+    decision_model: str = ""
+    support_model: str = ""
+    decision_max_tokens: int = 256
+    decision_timeout: float = 10.0
     # Legacy bootstrap only; saved connector settings take precedence.
     umnico_enabled: bool = False
     umnico_base_url: str = "https://api.umnico.com"
@@ -119,6 +123,7 @@ class Settings:
             "connect_timeout",
             "read_timeout",
             "openrouter_read_timeout",
+            "decision_timeout",
             "database_timeout",
             "server_startup_timeout",
             "server_shutdown_timeout",
@@ -134,6 +139,8 @@ class Settings:
             raise ValueError("token_refresh_margin must be finite and nonnegative")
         if self.max_completion_tokens <= 0:
             raise ValueError("max_completion_tokens must be positive")
+        if type(self.decision_max_tokens) is not int or not 16 <= self.decision_max_tokens <= 2048:
+            raise ValueError("decision_max_tokens must be between 16 and 2048")
         for name in (
             "history_context_messages",
             "history_context_chars",
@@ -160,6 +167,13 @@ class Settings:
             raise ValueError("Webhook limit and name must be set")
         if not self.default_model.strip():
             raise ValueError("DEFAULT_MODEL must not be empty")
+        for model in (self.decision_model, self.support_model):
+            if (
+                not isinstance(model, str)
+                or len(model) > self.model_max_chars
+                or any(char.isspace() for char in model)
+            ):
+                raise ValueError("Invalid role model identifier")
         if self.log_level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
             raise ValueError("Invalid LOG_LEVEL")
 

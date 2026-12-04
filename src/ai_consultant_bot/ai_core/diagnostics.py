@@ -20,6 +20,16 @@ def workflow_trace(result: OrchestrationResult, knowledge: Sequence[KnowledgeDoc
         "workflow_id": result.agent_id,
         "status": result.steps[-1].result.status.value,
         "steps": [
+            *(
+                [
+                    {
+                        "stage": "decision",
+                        "status": "fallback" if result.routing.error_code else "success",
+                    }
+                ]
+                if result.routing
+                else []
+            ),
             {"stage": "routing", "status": "success"},
             *(
                 {"stage": step.agent_id, "status": step.result.status.value}

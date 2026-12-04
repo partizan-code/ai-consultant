@@ -16,6 +16,7 @@ from ai_consultant_bot.storage import Lead
 
 TEST_CHAT_ID = "test"
 AGENT_STAGE_LABELS = {
+    "decision": "Decision Layer",
     "routing": "Выбор маршрута (Router)",
     "knowledge": "Поиск источников (Knowledge)",
     "support": "Ответ по источникам (Support)",
@@ -24,6 +25,7 @@ AGENT_STAGE_LABELS = {
     "validation": "Проверка ответа (Validator)",
 }
 AGENT_STATUS_LABELS = {
+    "fallback": "Переход к Legacy",
     "success": "Успешно",
     "needs_clarification": "Нужно уточнение",
     "insufficient_evidence": "Недостаточно данных",
@@ -135,7 +137,10 @@ def show_test_chat(
                     settings,
                     panel_request_timeout=max(
                         settings.panel_request_timeout,
-                        settings.openrouter_read_timeout + settings.connect_timeout + 5,
+                        settings.decision_timeout
+                        + settings.openrouter_read_timeout
+                        + settings.connect_timeout
+                        + 5,
                     ),
                 )
                 now = datetime.now(UTC).isoformat()

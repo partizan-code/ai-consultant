@@ -1,45 +1,64 @@
-"""Conservative, temporary intent rules for the text workflow prototype."""
+"""Allowlisted Python execution plans; intent understanding belongs to the LLM."""
 
-import re
 from typing import Protocol
 
-from ai_consultant_bot.ai_core.contracts import AgentRequest, WorkflowPlan, WorkflowStep
+from ai_consultant_bot.ai_core.contracts import (
+    AgentRequest,
+    RoutingDecision,
+    WorkflowPlan,
+    WorkflowStep,
+)
 
 LEGACY_CONSULTATION = "legacy_consultation"
 KNOWLEDGE = "knowledge"
 SUPPORT = "support"
 LEGACY_PLAN = WorkflowPlan(LEGACY_CONSULTATION, (WorkflowStep(LEGACY_CONSULTATION),))
 SUPPORT_PLAN = WorkflowPlan("knowledge_support", (WorkflowStep(KNOWLEDGE), WorkflowStep(SUPPORT)))
+WORKFLOWS = {plan.workflow_id: plan for plan in (LEGACY_PLAN, SUPPORT_PLAN)}
+MAX_KNOWLEDGE_QUERIES = 3
+MAX_QUERY_CHARS = 200
+INTENTS = frozenset(("information", "service", "sales", "product", "mixed", "ambiguous"))
+REASON_CODES = frozenset(
+    (
+        "information_question",
+        "service_question",
+        "sales_request",
+        "product_question",
+        "mixed_request",
+        "unclear_request",
+        "context_followup",
+        "clarification_required",
+        "decision_error",
+    )
+)
 
-# Sales, product selection and mixed intents remain with the existing consultant.
-SALES = re.compile(
-    r"\b(?:подбер\w*|подбор\w*|выбр\w*|выбор\w*|порекоменду\w*|посовету\w*|"
-    r"куп\w*|покуп\w*|заказат\w*|покаж\w*|(?:нужен|хочу|ищу)\s+диван\w*|"
-    r"каки\w*\s+(?:(?:у\s+вас|есть|можно)\s+)*диван\w*|бюджет\w*|обивк\w*|размер\w*|"
-    r"модел\w*|ассортимент\w*|каталог\w*|наличи\w*|ткани|цвет\w*|"
-    r"recommend\w*|choose|buy|looking|price\s+of\s+(?:a\s+)?sofa)\b",
-    re.IGNORECASE,
-)
-PRODUCT_PRICE = re.compile(
-    r"(?:сколько\s+стоит|цен\w*|стоимост\w*)\s+(?:(?:этот|ваш)\s+)?диван\w*\b|"
-    r"\bдиван\w*\b\s+(?:цен\w*|стоимост\w*|сколько\s+стоит)",
-    re.IGNORECASE,
-)
-SERVICE = re.compile(
-    r"\b(?:достав\w*|оплат\w*|платеж\w*|рассроч\w*|кредит\w*|гаранти\w*|"
-    r"адрес\w*|самовывоз\w*|сборк\w*|возврат\w*|рекламаци\w*|ремонт\w*|"
-    r"обслужив\w*|уход\w*|ухаж\w*|чист\w*|delivery|payment|installment\w*|warranty|"
-    r"address|opening\s+hours|care|repair|refund)\b|"
-    r"режим\s+работы|график\s+работы|часы\s+работы|как\s+(?:к\s+вам\s+)?добраться|(?:когда|до\s+скольки|во\s+сколько)\s+"
-    r"(?:вы\s+)?(?:работаете|откры\w*|закры\w*)|где\s+(?:вы|находится|находитесь)\b|"
-    r"(?:о\s+компании|ваш\w*\s+компани\w*|ваш\w*\s+салон\w*|"
-    r"когда\s+(?:основана|открылась)\s+компания)",
-    re.IGNORECASE,
-)
+
+def valid_decision(decision: object) -> bool:
+    return (
+        isinstance(decision, RoutingDecision)
+        and isinstance(decision.intent, str)
+        and decision.intent in INTENTS
+        and isinstance(decision.workflow_id, str)
+        and decision.workflow_id in WORKFLOWS
+        and type(decision.needs_clarification) is bool
+        and isinstance(decision.reason_code, str)
+        and decision.reason_code in REASON_CODES
+        and isinstance(decision.knowledge_queries, tuple)
+        and len(decision.knowledge_queries) <= MAX_KNOWLEDGE_QUERIES
+        and all(
+            isinstance(query, str) and query.strip() == query and 0 < len(query) <= MAX_QUERY_CHARS
+            for query in decision.knowledge_queries
+        )
+        and len(set(decision.knowledge_queries)) == len(decision.knowledge_queries)
+        and (
+            decision.workflow_id != SUPPORT_PLAN.workflow_id
+            or (decision.intent in ("information", "service") and bool(decision.knowledge_queries))
+        )
+    )
 
 
 class AgentRouter(Protocol):
-    def route(self, request: AgentRequest) -> WorkflowPlan: ...
+    def route(self, decision: RoutingDecision | AgentRequest) -> WorkflowPlan: ...
 
 
 class LegacyAgentRouter:
@@ -48,8 +67,7 @@ class LegacyAgentRouter:
 
 
 class TextWorkflowRouter:
-    def route(self, request: AgentRequest) -> WorkflowPlan:
-        text = request.message.casefold().replace("ё", "е")
-        if SALES.search(text) or PRODUCT_PRICE.search(text):
+    def route(self, decision: RoutingDecision) -> WorkflowPlan:
+        if not valid_decision(decision):
             return LEGACY_PLAN
-        return SUPPORT_PLAN if SERVICE.search(text) else LEGACY_PLAN
+        return WORKFLOWS[decision.workflow_id]

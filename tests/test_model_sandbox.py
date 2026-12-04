@@ -15,6 +15,7 @@ from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.model_sandbox import ModelDialogue, load_model_settings
 from ai_consultant_bot.openrouter import OpenRouterClient
+from tests.decision_fixtures import decision_completion, decision_data, is_decision
 
 
 def test_model_settings_ignore_backend_secrets_and_process_overrides(tmp_path, monkeypatch) -> None:
@@ -63,6 +64,8 @@ def test_dialogue_updates_and_clears_lead_without_database_or_umnico(tmp_path: P
         assert request.url.host == "openrouter.ai"
         assert request.url.path == "/api/v1/chat/completions"
         assert request.headers["Authorization"] == "Bearer synthetic-key"
+        if is_decision(json.loads(request.content)):
+            return decision_completion(workflow="legacy_consultation")
         payloads.append(json.loads(request.content))
         return httpx.Response(
             200,
@@ -144,7 +147,9 @@ def test_core_failure_does_not_change_restored_state(tmp_path, monkeypatch, canc
     monkeypatch.setattr(ResponseComposer, "compose", compose)
 
     class Client:
-        async def complete(self, messages, *, model):
+        async def complete(self, messages, *, model, max_tokens=None):
+            if max_tokens is not None:
+                return json.dumps(decision_data(workflow="legacy_consultation"))
             return '{"reply":"Ответ.","lead":{"city":{"clear":"Забудьте город"}}}'
 
     records = []
@@ -178,6 +183,8 @@ def test_cli_runs_common_core_with_explicit_test_settings(
         assert request.headers["Authorization"] == "Bearer synthetic-cli-key"
         payload = json.loads(request.content)
         assert payload["model"] == "cli/model"
+        if is_decision(payload):
+            return decision_completion(workflow="legacy_consultation")
         calls.append(payload)
         return httpx.Response(
             200,

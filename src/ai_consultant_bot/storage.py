@@ -166,9 +166,16 @@ def get_setting(connection: sqlite3.Connection, key: str) -> str:
 
 
 def set_setting(connection: sqlite3.Connection, key: str, value: str) -> None:
-    if key not in {"model", "support_system_prompt"}:
+    if key not in {
+        "model",
+        "decision_model",
+        "support_model",
+        "decision_max_tokens",
+        "decision_system_prompt",
+        "support_system_prompt",
+    }:
         raise ValueError("Unsupported persistent setting")
-    if not value.strip():
+    if not value.strip() and key not in {"decision_model", "support_model"}:
         raise ValueError("Invalid persistent setting value")
     connection.execute(
         "INSERT INTO settings(key, value) VALUES (?, ?) "

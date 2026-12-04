@@ -6,6 +6,10 @@ import sqlite3
 from dataclasses import asdict
 from typing import Any
 
+from ai_consultant_bot.ai_core.decision import (
+    DEFAULT_DECISION_SYSTEM_PROMPT,
+    validate_decision_prompt,
+)
 from ai_consultant_bot.ai_core.support import DEFAULT_SUPPORT_SYSTEM_PROMPT, validate_support_prompt
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.storage import (
@@ -27,10 +31,26 @@ WITH members AS (
 
 def read_settings(settings: Settings) -> dict[str, Any]:
     with open_database(settings.database_path, timeout=settings.database_timeout) as connection:
+        connection.execute("BEGIN")
         return {
             "model": get_setting(connection, "model"),
+            "decision_model": read_optional_setting(connection, "decision_model", ""),
+            "support_model": read_optional_setting(connection, "support_model", ""),
+            "decision_max_tokens": int(
+                read_optional_setting(connection, "decision_max_tokens", "256")
+            ),
+            "decision_system_prompt": read_optional_setting(
+                connection, "decision_system_prompt", DEFAULT_DECISION_SYSTEM_PROMPT
+            ),
             "support_system_prompt": read_support_prompt(connection),
         }
+
+
+def read_optional_setting(connection: sqlite3.Connection, key: str, default: str) -> str:
+    try:
+        return get_setting(connection, key)
+    except KeyError:
+        return default
 
 
 def read_support_prompt(connection: sqlite3.Connection) -> str:
@@ -41,22 +61,45 @@ def read_support_prompt(connection: sqlite3.Connection) -> str:
 
 
 def update_settings(
-    settings: Settings, model: str | None = None, support_system_prompt: str | None = None
+    settings: Settings,
+    model: str | None = None,
+    support_system_prompt: str | None = None,
+    decision_model: str | None = None,
+    support_model: str | None = None,
+    decision_system_prompt: str | None = None,
+    decision_max_tokens: int | None = None,
 ) -> dict[str, Any]:
     values = {}
-    if model is not None:
-        model = model.strip()
-        if not model or len(model) > settings.model_max_chars or any(c.isspace() for c in model):
-            raise ValueError("Invalid model identifier")
-        values["model"] = model
+    for key, value in (
+        ("model", model),
+        ("decision_model", decision_model),
+        ("support_model", support_model),
+    ):
+        if value is not None:
+            if not isinstance(value, str):
+                raise ValueError("Invalid model identifier")
+            value = value.strip()
+            if (
+                (not value and key == "model")
+                or len(value) > settings.model_max_chars
+                or any(c.isspace() for c in value)
+            ):
+                raise ValueError("Invalid model identifier")
+            values[key] = value
     if support_system_prompt is not None:
         values["support_system_prompt"] = validate_support_prompt(support_system_prompt)
+    if decision_system_prompt is not None:
+        values["decision_system_prompt"] = validate_decision_prompt(decision_system_prompt)
+    if decision_max_tokens is not None:
+        if type(decision_max_tokens) is not int or not 16 <= decision_max_tokens <= 2048:
+            raise ValueError("Invalid decision token limit")
+        values["decision_max_tokens"] = decision_max_tokens
     if not values:
         raise ValueError("Settings are required")
     with open_database(settings.database_path, timeout=settings.database_timeout) as connection:
         with connection:
             for key, value in values.items():
-                set_setting(connection, key, value)
+                set_setting(connection, key, str(value))
     return values
 
 

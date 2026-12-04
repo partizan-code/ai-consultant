@@ -38,7 +38,13 @@ class OpenRouterClient:
     async def aclose(self) -> None:
         await self._http.aclose()
 
-    async def complete(self, messages: list[ChatMessage], *, model: str | None = None) -> str:
+    async def complete(
+        self,
+        messages: list[ChatMessage],
+        *,
+        model: str | None = None,
+        max_tokens: int | None = None,
+    ) -> str:
         """Caller supplies a stored model override; secrets are never persisted here."""
         key = self._settings.openrouter_api_key
         if not key or any(char.isspace() for char in key):
@@ -46,6 +52,8 @@ class OpenRouterClient:
         selected_model = self._settings.default_model if model is None else model
         if not selected_model.strip() or not messages:
             raise ValueError("A model and at least one message are required")
+        if max_tokens is not None and (type(max_tokens) is not int or max_tokens <= 0):
+            raise ValueError("max_tokens must be a positive integer")
         data = await request_json(
             self._http,
             "openrouter",
@@ -55,7 +63,9 @@ class OpenRouterClient:
             body={
                 "model": selected_model,
                 "messages": messages,
-                "max_tokens": self._settings.max_completion_tokens,
+                "max_tokens": self._settings.max_completion_tokens
+                if max_tokens is None
+                else max_tokens,
                 "stream": False,
             },
         )

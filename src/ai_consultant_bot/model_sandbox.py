@@ -13,6 +13,10 @@ from dotenv import dotenv_values
 from loguru import logger
 
 from ai_consultant_bot.ai_core.contracts import OrchestrationResult
+from ai_consultant_bot.ai_core.decision import (
+    DEFAULT_DECISION_SYSTEM_PROMPT,
+    validate_decision_prompt,
+)
 from ai_consultant_bot.ai_core.legacy import build_legacy_request
 from ai_consultant_bot.ai_core.support import DEFAULT_SUPPORT_SYSTEM_PROMPT, validate_support_prompt
 from ai_consultant_bot.ai_core.text_workflow import create_text_orchestrator
@@ -40,6 +44,8 @@ def load_model_settings(path: Path, *, model: str | None = None) -> Settings:
         openrouter_api_key=key,
         openrouter_proxy_url=(values.get("OPENROUTER_PROXY_URL") or "").strip(),
         default_model=model or values.get("MODEL_TEST_MODEL") or Settings().default_model,
+        decision_model=(values.get("MODEL_TEST_DECISION_MODEL") or "").strip(),
+        support_model=(values.get("MODEL_TEST_SUPPORT_MODEL") or "").strip(),
         knowledge_base_path=knowledge_path,
     )
 
@@ -51,9 +57,11 @@ class ModelDialogue:
         *,
         knowledge: Sequence[KnowledgeDocument] | None = None,
         support_system_prompt: str = DEFAULT_SUPPORT_SYSTEM_PROMPT,
+        decision_system_prompt: str = DEFAULT_DECISION_SYSTEM_PROMPT,
     ) -> None:
         self.settings = settings
         self.support_system_prompt = validate_support_prompt(support_system_prompt)
+        self.decision_system_prompt = validate_decision_prompt(decision_system_prompt)
         self.conversation_id = uuid4().hex
         self.session_id = uuid4().hex
         self.session_generation = 0
@@ -167,7 +175,7 @@ class ModelDialogue:
             session_generation=self.session_generation,
         )
         result = await create_text_orchestrator(
-            self.settings, client, self.support_system_prompt
+            self.settings, client, self.support_system_prompt, self.decision_system_prompt
         ).run(request)
         if self.state() != before:
             raise APIError("ai_core", "test_dialogue_superseded")

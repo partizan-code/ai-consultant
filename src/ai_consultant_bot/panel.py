@@ -12,6 +12,10 @@ from uuid import uuid4
 import streamlit as st
 from streamlit.delta_generator import DeltaGenerator
 
+from ai_consultant_bot.ai_core.decision import (
+    DECISION_PROMPT_MAX_CHARS,
+    DEFAULT_DECISION_SYSTEM_PROMPT,
+)
 from ai_consultant_bot.ai_core.support import (
     DEFAULT_SUPPORT_SYSTEM_PROMPT,
     SUPPORT_PROMPT_MAX_CHARS,
@@ -670,12 +674,42 @@ def show_settings(settings: Settings) -> None:
         return
     with st.form("settings"):
         model = st.text_input(
-            "Модель OpenRouter",
+            "Основная модель Legacy (OpenRouter)",
             value=data["model"],
             max_chars=settings.model_max_chars,
             key="settings_model",
         )
-        st.caption("Модель применяется к следующим заданиям. Активность задаётся в переписке.")
+        st.caption(
+            "Основная модель используется в production. Decision и Support работают в тестовом чате."
+        )
+        decision_model = st.text_input(
+            "Decision Model",
+            value=data.get("decision_model", ""),
+            max_chars=settings.model_max_chars,
+            key="settings_decision_model",
+            help="Пустое значение использует основную модель Legacy.",
+        )
+        support_model = st.text_input(
+            "Support Model",
+            value=data.get("support_model", ""),
+            max_chars=settings.model_max_chars,
+            key="settings_support_model",
+            help="Пустое значение использует основную модель Legacy.",
+        )
+        decision_tokens = st.number_input(
+            "Лимит токенов Decision",
+            min_value=16,
+            max_value=2048,
+            value=data.get("decision_max_tokens", 256),
+            key="settings_decision_max_tokens",
+        )
+        decision_prompt = st.text_area(
+            "Инструкция Decision Layer",
+            value=data.get("decision_system_prompt", DEFAULT_DECISION_SYSTEM_PROMPT),
+            max_chars=DECISION_PROMPT_MAX_CHARS,
+            height=260,
+            key="settings_decision_system_prompt",
+        )
         support_prompt = st.text_area(
             "Инструкция Support Specialist",
             value=data.get("support_system_prompt", DEFAULT_SUPPORT_SYSTEM_PROMPT),
@@ -688,7 +722,14 @@ def show_settings(settings: Settings) -> None:
                 settings,
                 "PUT",
                 "settings",
-                {"model": model, "support_system_prompt": support_prompt},
+                {
+                    "model": model,
+                    "decision_model": decision_model,
+                    "support_model": support_model,
+                    "decision_max_tokens": decision_tokens,
+                    "decision_system_prompt": decision_prompt,
+                    "support_system_prompt": support_prompt,
+                },
             )
             st.success("Настройки сохранены.")
     show_connector_settings(settings)

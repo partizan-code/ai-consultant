@@ -183,7 +183,12 @@ def test_test_chat_reset_clears_draft_history_lead_and_does_not_replay(
 
     def reply_request(settings, method, path, payload):
         assert method == "POST" and path == "test-chat/reply"
-        assert settings.panel_request_timeout > settings.openrouter_read_timeout
+        assert (
+            settings.panel_request_timeout
+            > settings.decision_timeout
+            + settings.openrouter_read_timeout
+            + settings.connect_timeout
+        )
         requests.append(deepcopy(payload))
         state = deepcopy(payload["state"])
         state["history"] += [
@@ -333,10 +338,18 @@ def test_panel_settings_status_and_reload(backend: SimpleNamespace) -> None:
     assert not app.exception
     app.radio(key="panel_section").set_value("Настройки").run()
     app.text_input[0].set_value("new/model")
+    app.text_input(key="settings_decision_model").set_value("fast/model")
+    app.text_input(key="settings_support_model").set_value("support/model")
+    app.number_input(key="settings_decision_max_tokens").set_value(320)
+    app.text_area(key="settings_decision_system_prompt").set_value("Новая инструкция Decision.")
     app.text_area(key="settings_support_system_prompt").set_value("Новая инструкция Support.")
     button(app, "Сохранить настройки").click().run()
     assert backend.settings == {
         "model": "new/model",
+        "decision_model": "fast/model",
+        "support_model": "support/model",
+        "decision_max_tokens": 320,
+        "decision_system_prompt": "Новая инструкция Decision.",
         "support_system_prompt": "Новая инструкция Support.",
     }
     button(app, "Обновить базу знаний").click().run()
@@ -1199,6 +1212,9 @@ def test_timer_keeps_settings_edits_and_shows_current_saved_values(
     app.radio(key="panel_section").set_value("Настройки").run()
     app.session_state["settings_model"] = "unsaved/model"
     app.session_state["settings_support_system_prompt"] = "Несохранённая инструкция"
+    app.session_state["settings_decision_model"] = "unsaved/decision"
+    app.session_state["settings_support_model"] = "unsaved/support"
+    app.session_state["settings_decision_system_prompt"] = "Несохранённая инструкция Decision"
     app.run()
     backend.settings = {"model": "external/model"}
     backend.calls.clear()
@@ -1207,6 +1223,11 @@ def test_timer_keeps_settings_edits_and_shows_current_saved_values(
     assert not app.exception
     assert app.session_state["settings_model"] == "unsaved/model"
     assert app.session_state["settings_support_system_prompt"] == "Несохранённая инструкция"
+    assert app.session_state["settings_decision_model"] == "unsaved/decision"
+    assert app.session_state["settings_support_model"] == "unsaved/support"
+    assert (
+        app.session_state["settings_decision_system_prompt"] == "Несохранённая инструкция Decision"
+    )
     assert any("external/model" in item.value for item in app.caption)
     assert backend.calls == [("GET", "settings", None)]
 
@@ -1229,7 +1250,7 @@ def test_section_timer_recovers_from_initial_error(
     if section == "Состояние":
         assert len(app.table) == 1 and not app.warning
     else:
-        assert len(app.text_input) == 1
+        assert len(app.text_input) == 3
     assert all(method == "GET" for method, _, _ in backend.calls)
 
 

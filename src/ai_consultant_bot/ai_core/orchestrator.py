@@ -14,6 +14,7 @@ from ai_consultant_bot.ai_core.contracts import (
     WorkflowStep,
     valid_request,
 )
+from ai_consultant_bot.ai_core.decision import DecisionRouter
 from ai_consultant_bot.ai_core.responses import (
     OrchestrationError,
     ResponseComposer,
@@ -30,15 +31,21 @@ class MainOrchestrator:
         router: AgentRouter,
         composer: ResponseComposer,
         validator: ResponseValidator,
+        decision_router: DecisionRouter | None = None,
     ) -> None:
         self._runtime = runtime
         self._router = router
         self._composer = composer
         self._validator = validator
+        self._decision_router = decision_router
 
     async def run(self, request: AgentRequest) -> OrchestrationResult:
         # Step results are operation-local. Never accept caller-supplied/stale evidence.
-        if not valid_request(request) or request.previous_results:
+        if (
+            not valid_request(request)
+            or request.previous_results
+            or request.routing_decision is not None
+        ):
             raise OrchestrationError("ai_core", "invalid_agent_request")
         workflow_id = "-"
 
@@ -59,9 +66,17 @@ class MainOrchestrator:
 
         log_stage("request", "started")
         stage = "routing"
+        routing = None
         try:
+            if self._decision_router is not None:
+                stage = "decision"
+                log_stage(stage, "started")
+                routing = await self._decision_router.decide(request)
+                request = replace(request, routing_decision=routing.decision)
+                log_stage(stage, "fallback" if routing.error_code else "success")
+            stage = "routing"
             log_stage(stage, "started")
-            plan = self._router.route(request)
+            plan = self._router.route(routing.decision if routing else request)
             if (
                 not isinstance(plan, WorkflowPlan)
                 or not isinstance(plan.workflow_id, str)
@@ -103,19 +118,23 @@ class MainOrchestrator:
             log_stage(stage, "cancelled")
             log_stage("request", "cancelled")
             raise
-        except Exception:
+        except Exception as error:
             log_stage(stage, "failed")
             log_stage("request", "failed")
+            if isinstance(error, OrchestrationError) and routing and routing.completion_received:
+                error.completion_received = True
             raise
         log_stage("request", response.status.value)
         return OrchestrationResult(
             request_id=request.request_id,
             agent_id=plan.workflow_id,
             output=output,
-            completion_received=response.completion_received,
+            completion_received=response.completion_received
+            or bool(routing and routing.completion_received),
             steps=response.steps,
             evidence=response.evidence,
             conversation_id=request.conversation_id,
             session_id=request.session_id,
             session_generation=request.session_generation,
+            routing=routing,
         )
