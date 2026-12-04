@@ -8,6 +8,7 @@ import httpx
 import pytest
 from streamlit.runtime.scriptrunner_utils.script_requests import ScriptRequests
 from streamlit.testing.v1 import AppTest
+from streamlit.testing.v1.element_tree import parse_tree_from_messages
 from streamlit.testing.v1.local_script_runner import LocalScriptRunner
 
 from ai_consultant_bot.config import Settings
@@ -348,6 +349,81 @@ def test_panel_manual_reply_and_refresh_do_not_resend(backend: SimpleNamespace) 
     assert app.text_area[0].value == ""
 
 
+@pytest.mark.parametrize("test_chat", [False, True])
+@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize("existing_history", [False, True])
+def test_message_is_visible_before_send_request_finishes(
+    backend: SimpleNamespace,
+    timer: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    test_chat: bool,
+    failed: bool,
+    existing_history: bool,
+) -> None:
+    import ai_consultant_bot.panel as views
+
+    original_request = views.admin_request
+    observed = []
+    previous = (
+        [
+            {
+                "direction": "incoming",
+                "text": "Предыдущее сообщение",
+                "occurred_at": "2026-11-19T16:00:00Z",
+                "imported": False,
+            }
+        ]
+        if existing_history
+        else []
+    )
+    previous_texts = [message["text"] for message in previous]
+    backend.messages = previous
+
+    def request(settings, method, path, payload=None):
+        if method != "POST":
+            return original_request(settings, method, path, payload)
+        # Inspect the UI already emitted to the browser while the request is still in progress.
+        tree = parse_tree_from_messages(timer.runner.forward_msgs())
+        assert [message.text[0].value for message in tree.chat_message] == [
+            *previous_texts,
+            "Сразу в ленте",
+        ]
+        message = tree.chat_message[-1]
+        assert message.name == ("user" if test_chat else "assistant")
+        assert ("Ожидание ответа…" if test_chat else "Отправляется…") in message.caption[0].value
+        observed.append(path)
+        if failed:
+            raise PanelError("Синтетическая ошибка отправки")
+        if test_chat:
+            return {"reply": "Ответ модели", "state": payload["state"], "model": "test/model"}
+        return original_request(settings, method, path, payload)
+
+    monkeypatch.setattr(views, "admin_request", request)
+    monkeypatch.setattr("ai_consultant_bot.model_sandbox_panel.admin_request", request)
+    app = panel()
+    if test_chat:
+        app.button(key="test_chat_tab").click().run()
+        app.session_state["test_chat_messages"] = previous
+    app.text_area[0].set_value("Сразу в ленте")
+    button(app, "Отправить сообщение").click().run()
+    assert not app.exception
+    assert observed == ["test-chat/reply" if test_chat else "chats/1/send-text"]
+    if failed:
+        assert app.error[0].value == "Синтетическая ошибка отправки"
+        assert app.text_area[0].value == "Сразу в ленте"
+        assert [message.text[0].value for message in app.chat_message] == previous_texts
+    else:
+        assert [message.text[0].value for message in app.chat_message] == (
+            [*previous_texts, "Сразу в ленте", "Ответ модели"]
+            if test_chat
+            else [*previous_texts, "Сразу в ленте"]
+        )
+        assert app.text_area[0].value == ""
+        assert not any("…" in caption.value for caption in app.caption)
+    app.run()
+    assert not app.exception and len(observed) == 1
+
+
 def test_panel_unknown_disables_new_manual_send(backend: SimpleNamespace) -> None:
     backend.outcome = "unknown"
     app = panel()
@@ -616,6 +692,7 @@ def timer(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     original_request = ScriptRequests.request_rerun
 
     def run(runner, *args, **kwargs):
+        state.runner = runner
         state.deliver = state.active
         state.fragment_ids = list(
             dict.fromkeys(

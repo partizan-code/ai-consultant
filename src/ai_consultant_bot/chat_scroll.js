@@ -115,7 +115,14 @@
             delete window.aiConsultantChatScroll;
         }
     };
-    window.aiConsultantChatScroll = {view, refresh, cleanup};
+    const followLatest = () => {
+        userInput = false;
+        following = true;
+        cancelAnimationFrame(inputFrame);
+        clearTimeout(inputTimeout);
+        refresh();
+    };
+    window.aiConsultantChatScroll = {view, refresh, cleanup, followLatest};
     mutationObserver.observe(document.body, {childList: true, subtree: true, characterData: true});
     bind();
     refresh();

@@ -33,6 +33,7 @@ def show_test_chat(
     client_card: DeltaGenerator,
     lead_labels: dict[str, str],
     render_messages: Callable,
+    create_history: Callable[[], tuple[DeltaGenerator, DeltaGenerator]],
 ) -> None:
     if "test_chat_state" not in st.session_state:
         reset_test_chat()
@@ -48,7 +49,9 @@ def show_test_chat(
     with st.container(border=False, key="conversation_window"):
         with st.container(horizontal=True, vertical_alignment="center", key="conversation_header"):
             st.subheader("Тестовый чат")
-        render_messages(settings, -1, {"messages": st.session_state["test_chat_messages"]})
+        detail = {"messages": st.session_state["test_chat_messages"]}
+        history, pending_message = create_history()
+        render_messages(settings, -1, detail, history)
         with st.container(key="reply_composer"):
             with st.form(f"test_chat_form_{revision}"):
                 text = st.text_area(
@@ -80,6 +83,24 @@ def show_test_chat(
                         settings.openrouter_read_timeout + settings.connect_timeout + 5,
                     ),
                 )
+                now = datetime.now(UTC).isoformat()
+                incoming = {
+                    "direction": "incoming",
+                    "text": text,
+                    "occurred_at": now,
+                    "imported": False,
+                }
+                render_messages(
+                    settings,
+                    -1,
+                    {
+                        "messages": [
+                            {**incoming, "pending": "Ожидание ответа…"},
+                        ]
+                    },
+                    pending_message,
+                    initialize_scroll=False,
+                )
                 try:
                     with st.spinner("Лейла готовит ответ…"):
                         result = admin_request(
@@ -89,14 +110,19 @@ def show_test_chat(
                             {"text": text, "state": state},
                         )
                 except PanelError as error:
+                    pending_message.empty()
                     st.error(str(error))
                     return
                 if st.session_state["test_chat_revision"] != revision:
                     return
-                now = datetime.now(UTC).isoformat()
                 additions = [
-                    {"direction": direction, "text": value, "occurred_at": now, "imported": False}
-                    for direction, value in (("incoming", text), ("outgoing", result["reply"]))
+                    incoming,
+                    {
+                        "direction": "outgoing",
+                        "text": result["reply"],
+                        "occurred_at": datetime.now(UTC).isoformat(),
+                        "imported": False,
+                    },
                 ]
                 st.session_state["test_chat_messages"] = (
                     st.session_state["test_chat_messages"] + additions

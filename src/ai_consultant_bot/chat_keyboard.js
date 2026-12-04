@@ -18,8 +18,17 @@
         editor.blur();
         button.click();
     };
-    document.addEventListener("keydown", onKeyDown, true);
+    const onClick = event => {
+        const button = event.target?.closest?.('[class*="st-key-reply_send_"] button');
+        const editor = button?.closest(".st-key-reply_composer")?.querySelector("textarea");
+        if (button && !button.disabled && editor?.value.trim()) {
+            window.aiConsultantChatScroll?.followLatest();
+        }
+    };
+    document.addEventListener("keydown", onKeyDown, {capture: true});
+    document.addEventListener("click", onClick, {capture: true});
     window.aiConsultantChatKeyboard = () => {
-        document.removeEventListener("keydown", onKeyDown, true);
+        document.removeEventListener("keydown", onKeyDown, {capture: true});
+        document.removeEventListener("click", onClick, {capture: true});
     };
 })();

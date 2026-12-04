@@ -61,6 +61,7 @@ function fixture({nested = false} = {}) {
         get content() {return current.content;},
         get scroller() {return current.scroller;},
         observers, mutations,
+        followLatest() {context.window.aiConsultantChatScroll.followLatest();},
         render(view = "1:0:1") {vm.runInNewContext(script.replace("__CHAT_VIEW__", view), context);},
         frame() {
             const pending = [...frames.values()]; frames.clear();
@@ -226,7 +227,7 @@ test("sending a reply reopens the bottom and follows its later webhook", () => {
     const f = fixture();
     f.render(); f.frame();
     f.userScroll(100);
-    f.render("1:0:2"); f.frame();
+    f.followLatest(); f.frame();
     assert.equal(f.scroller.scrollTop, 1200);
     f.scroller.scrollHeight = 2000;
     f.mutate(); f.frame();

@@ -14,8 +14,19 @@ function fixture() {
     const window = {};
     const actions = [];
     let committed = "old text";
-    const button = {disabled: false, click() { actions.push(["send", committed]); }};
-    const composer = {querySelector() { return button; }};
+    let followCount = 0;
+    window.aiConsultantChatScroll = {followLatest() {followCount++;}};
+    const button = {
+        disabled: false,
+        closest(selector) {return selector === ".st-key-reply_composer" ? composer : this;},
+        click() {
+            actions.push(["send", committed]);
+            const event = new Event("click");
+            Object.defineProperty(event, "target", {value: this});
+            document.dispatchEvent(event);
+        },
+    };
+    const composer = {querySelector(selector) {return selector === "textarea" ? editor : button;}};
     const editor = {
         tagName: "TEXTAREA", disabled: false, value: "new text",
         closest() { return composer; },
@@ -26,6 +37,7 @@ function fixture() {
     render();
     return {
         editor, button, actions, render,
+        get followCount() {return followCount;},
         press(properties = {}, target = editor) {
             const event = new Event("keydown", {cancelable: true});
             Object.defineProperties(event, Object.fromEntries(
@@ -43,6 +55,18 @@ test("Enter commits current text and sends exactly once after rerenders", () => 
     f.render(); f.render();
     assert.equal(f.press().defaultPrevented, true);
     assert.deepEqual(f.actions, [["blur"], ["send", "new text"]]);
+    assert.equal(f.followCount, 1);
+});
+
+test("clicking send follows the pending message immediately without duplicate handlers", () => {
+    const f = fixture();
+    f.render(); f.render();
+    f.button.click();
+    assert.equal(f.followCount, 1);
+    f.button.disabled = true; f.button.click();
+    f.button.disabled = false;
+    f.editor.value = " \n "; f.button.click();
+    assert.equal(f.followCount, 1);
 });
 
 test("Shift+Enter leaves the browser's line break untouched", () => {

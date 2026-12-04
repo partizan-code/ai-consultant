@@ -175,6 +175,9 @@ PANEL_STYLES = """
         max-width: 100%;
     }
     .st-key-chat_thread [data-testid="stVerticalBlock"] { gap: 0.25rem; }
+    .st-key-chat_thread:has([data-testid="stChatMessage"]) [data-testid="stAlert"] {
+        display: none;
+    }
     .st-key-chat_thread [data-testid="stChatMessage"] {
         padding: 0.45rem 0.65rem;
         gap: 0.5rem;
@@ -269,8 +272,9 @@ def show_chat(settings: Settings, chat_id: int, client_card: DeltaGenerator) -> 
         st.fragment(run_every=settings.panel_refresh_interval)(show_chat_updates)(
             settings, chat_id, client_card
         )
-        run_history_refresh(show_history_updates, settings, chat_id)
-        show_manual_reply(settings, chat_id)
+        history, pending_message = create_chat_history()
+        run_history_refresh(show_history_updates, settings, chat_id, history)
+        show_manual_reply(settings, chat_id, pending_message)
 
 
 def show_chat_updates(settings: Settings, chat_id: int, client_card: DeltaGenerator) -> None:
@@ -281,9 +285,11 @@ def show_chat_updates(settings: Settings, chat_id: int, client_card: DeltaGenera
         st.error(str(error))
 
 
-def show_history_updates(settings: Settings, chat_id: int) -> None:
+def show_history_updates(settings: Settings, chat_id: int, history: DeltaGenerator) -> None:
     try:
-        show_messages(settings, chat_id, admin_request(settings, "GET", f"chats/{chat_id}"))
+        show_messages(
+            settings, chat_id, admin_request(settings, "GET", f"chats/{chat_id}"), history
+        )
     except PanelError as error:
         st.error(str(error))
 
@@ -353,7 +359,20 @@ def show_chat_data(settings: Settings, chat_id: int, client_card: DeltaGenerator
             st.warning("Личный ответ после комментария пока недоступен: " + blocked)
 
 
-def show_messages(settings: Settings, chat_id: int, detail: dict) -> None:
+def create_chat_history() -> tuple[DeltaGenerator, DeltaGenerator]:
+    # Each fragment owns a stable slot: saved history and the message being sent.
+    with st.container(height=420, border=False, key="chat_thread", autoscroll=False):
+        return st.empty(), st.empty()
+
+
+def show_messages(
+    settings: Settings,
+    chat_id: int,
+    detail: dict,
+    history: DeltaGenerator,
+    *,
+    initialize_scroll: bool = True,
+) -> None:
     messages = detail["messages"]
     pending = [
         {
@@ -372,8 +391,7 @@ def show_messages(settings: Settings, chat_id: int, detail: dict) -> None:
             return timestamp if timestamp.tzinfo else timestamp.replace(tzinfo=UTC)
 
         messages = sorted([*messages, *pending], key=message_time)
-    # The script follows updates at the bottom without interrupting history reading.
-    with st.container(height=420, border=False, key="chat_thread", autoscroll=False):
+    with history.container():
         if not messages:
             st.info("В этом чате пока нет сообщений.")
         for message in messages:
@@ -391,15 +409,18 @@ def show_messages(settings: Settings, chat_id: int, detail: dict) -> None:
                 st.caption(
                     format_message_time(message["occurred_at"])
                     + (" · импорт" if message["imported"] else "")
+                    + (" · " + message["pending"] if message.get("pending") else "")
                 )
-    with st.container(key="chat_scroll_init"):
-        # Only integer view IDs enter this script; message content stays in st.text.
-        revision = st.session_state.get("chat_scroll_revision", 0)
-        script = CHAT_SCROLL_SCRIPT.replace("__CHAT_VIEW__", f"{chat_id}:0:{revision}")
-        st.html(f"<script>{script}\n{CHAT_KEYBOARD_SCRIPT}</script>", unsafe_allow_javascript=True)
+    if initialize_scroll:
+        with st.container(key="chat_scroll_init"):
+            revision = st.session_state.get("chat_scroll_revision", 0)
+            script = CHAT_SCROLL_SCRIPT.replace("__CHAT_VIEW__", f"{chat_id}:0:{revision}")
+            st.html(
+                f"<script>{script}\n{CHAT_KEYBOARD_SCRIPT}</script>", unsafe_allow_javascript=True
+            )
 
 
-def show_manual_reply(settings: Settings, chat_id: int) -> None:
+def show_manual_reply(settings: Settings, chat_id: int, pending_message: DeltaGenerator) -> None:
     revision_key = f"manual_revision_{chat_id}"
     pending_key = f"manual_attempt_{chat_id}"
     pending = st.session_state.get(pending_key)
@@ -426,11 +447,15 @@ def show_manual_reply(settings: Settings, chat_id: int) -> None:
         )
         # Refresh controls independently so typing is never overwritten by the timer.
         st.fragment(run_every=settings.panel_refresh_interval)(show_manual_updates)(
-            settings, chat_id, revision
+            settings, chat_id, revision, pending_message
         )
 
 
-def show_manual_updates(settings: Settings, chat_id: int, revision: int) -> None:
+def show_manual_updates(
+    settings: Settings, chat_id: int, revision: int, pending_message: DeltaGenerator
+) -> None:
+    # Reserve the pending slot on full runs, then clear it on control/timer reruns.
+    pending_message.empty()
     try:
         detail = admin_request(settings, "GET", f"chats/{chat_id}")
     except PanelError as error:
@@ -446,14 +471,14 @@ def show_manual_updates(settings: Settings, chat_id: int, revision: int) -> None
         key=f"reply_actions_{chat_id}",
     ):
         with st.container(horizontal=True, width="content"):
-            history = st.button("Импортировать историю", key=f"history_{chat_id}")
+            import_history = st.button("Импортировать историю", key=f"history_{chat_id}")
             selected = st.button("Использовать подсказку") if detail["chat"]["paused"] else False
         submit = st.button(
             "Отправить сообщение",
             key=f"reply_send_{chat_id}",
             disabled=bool(detail["reply_block_reason"]) or uncertain,
         )
-    if history:
+    if import_history:
         route_id = detail.get("reply_chat_id") or chat_id
         try:
             result = admin_request(settings, "POST", f"chats/{route_id}/import-history")
@@ -505,9 +530,27 @@ def show_manual_updates(settings: Settings, chat_id: int, revision: int) -> None
                 body = pending or {"request_id": str(uuid4()), "text": text}
                 st.session_state[pending_key] = body
                 route_id = detail.get("reply_chat_id") or chat_id
+                show_messages(
+                    settings,
+                    chat_id,
+                    {
+                        "messages": [
+                            {
+                                "direction": "outgoing",
+                                "text": text,
+                                "occurred_at": datetime.now(UTC).isoformat(),
+                                "imported": False,
+                                "pending": "Отправляется…",
+                            },
+                        ],
+                    },
+                    pending_message,
+                    initialize_scroll=False,
+                )
                 try:
                     result = admin_request(settings, "POST", f"chats/{route_id}/send-text", body)
                 except PanelError as error:
+                    pending_message.empty()
                     st.error(str(error))
                     return
                 st.session_state["send_result"] = result
@@ -530,7 +573,9 @@ def show_chats(settings: Settings) -> None:
     if chat_id := st.session_state.get("selected_chat_id"):
         with conversation:
             if chat_id == TEST_CHAT_ID:
-                show_test_chat(settings, client_card, LEAD_LABELS, show_messages)
+                show_test_chat(
+                    settings, client_card, LEAD_LABELS, show_messages, create_chat_history
+                )
             else:
                 show_chat(settings, chat_id, client_card)
 
