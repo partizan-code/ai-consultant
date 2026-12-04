@@ -10,11 +10,13 @@ from typing import Any
 from loguru import logger
 from starlette.concurrency import run_in_threadpool
 
+from ai_consultant_bot.ai_core.legacy import build_legacy_request, create_orchestrator
+from ai_consultant_bot.ai_core.responses import OrchestrationError
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.connectors.base import MessagingConnector
 from ai_consultant_bot.connectors.registry import ConnectorRegistry
-from ai_consultant_bot.consultation import Consultation, build_prompt, parse_consultation
+from ai_consultant_bot.consultation import Consultation
 from ai_consultant_bot.knowledge import KnowledgeBase
 from ai_consultant_bot.messaging import send_text
 from ai_consultant_bot.openrouter import OpenRouterClient
@@ -66,26 +68,22 @@ async def generate_consultation(
     knowledge: KnowledgeBase,
     openrouter: OpenRouterClient,
     context: dict[str, Any],
+    *,
+    request_id: str | None = None,
+    session_id: str | None = None,
 ) -> Consultation:
-    documents = knowledge.documents
-    context = dict(context)
-    model = context.pop("model")
+    request = build_legacy_request(
+        **context, knowledge=knowledge.documents, request_id=request_id, session_id=session_id
+    )
     started = monotonic()
     error_code, status_code = None, None
     try:
-        raw = await openrouter.complete(
-            build_prompt(
-                **context,
-                knowledge=documents,
-                reply_max_chars=settings.consultation_reply_max_chars,
-                lead_field_max_chars=settings.lead_field_max_chars,
-            ),
-            model=model,
-        )
+        result = await create_orchestrator(settings, openrouter).run(request)
         status_code = 200
-        result = parse_consultation(raw, context["history"], settings, known_lead=context["lead"])
     except APIError as error:
         error_code = error.code
+        if isinstance(error, OrchestrationError) and error.completion_received:
+            status_code = 200
         if error.status_code is not None:
             status_code = error.status_code
         raise
@@ -103,7 +101,7 @@ async def generate_consultation(
                     error_code=error_code,
                     status_code=status_code,
                 )
-    return result
+    return result.consultation
 
 
 def load_suggestion_context(
@@ -153,7 +151,9 @@ async def generate_suggestion(
     chat_id: int,
 ) -> str:
     context = await run_in_threadpool(read_suggestion_context, settings, chat_id)
-    result = await generate_consultation(settings, knowledge, openrouter, context)
+    result = await generate_consultation(
+        settings, knowledge, openrouter, context, session_id=f"chat:{chat_id}"
+    )
     await run_in_threadpool(save_suggestion_lead, settings, chat_id, context, result)
     return result.reply
 
@@ -175,7 +175,14 @@ async def process_next_job(
     if not context:
         return True
     try:
-        result = await generate_consultation(settings, knowledge, openrouter, context)
+        result = await generate_consultation(
+            settings,
+            knowledge,
+            openrouter,
+            context,
+            request_id=f"consultation:{job['id']}:{job['generation']}",
+            session_id=f"chat:{job['chat_id']}",
+        )
         with open_database(settings.database_path, timeout=settings.database_timeout) as connection:
             with connection:
                 connection.execute("BEGIN IMMEDIATE")

@@ -1,0 +1,105 @@
+"""Composition root and adapter for the unchanged consultation prompt and parser."""
+
+from collections.abc import Mapping, Sequence
+from uuid import uuid4
+
+from ai_consultant_bot.ai_core.contracts import (
+    AgentError,
+    AgentRequest,
+    AgentResult,
+    AgentStatus,
+    BusinessContext,
+    ClientState,
+    HistoryMessage,
+    PostField,
+    RequestMetadata,
+)
+from ai_consultant_bot.ai_core.orchestrator import MainOrchestrator
+from ai_consultant_bot.ai_core.registry import AgentRegistry
+from ai_consultant_bot.ai_core.responses import ResponseComposer, ResponseValidator
+from ai_consultant_bot.ai_core.routing import LEGACY_CONSULTATION, LegacyAgentRouter
+from ai_consultant_bot.ai_core.runtime import AgentRuntime
+from ai_consultant_bot.api_http import APIError
+from ai_consultant_bot.config import Settings
+from ai_consultant_bot.consultation import build_prompt, parse_consultation
+from ai_consultant_bot.knowledge import KnowledgeDocument
+from ai_consultant_bot.openrouter import OpenRouterClient
+from ai_consultant_bot.storage import Lead
+
+
+def build_legacy_request(
+    *,
+    history: Sequence[dict[str, str]],
+    lead: Lead,
+    post: Mapping[PostField, str | None],
+    source_type: str,
+    model: str,
+    knowledge: Sequence[KnowledgeDocument],
+    dialogue_state: Mapping[str, bool] | None = None,
+    request_id: str | None = None,
+    session_id: str | None = None,
+) -> AgentRequest:
+    messages = tuple(HistoryMessage(item["direction"], item["text"]) for item in history)
+    return AgentRequest(
+        request_id=request_id or uuid4().hex,
+        session_id=session_id,
+        message=next(
+            (item.text for item in reversed(messages) if item.direction == "incoming"), ""
+        ),
+        history=messages,
+        state=ClientState(lead, (dialogue_state or {}).get("payment_options_mentioned", False)),
+        business=BusinessContext(tuple(knowledge), post),
+        metadata=RequestMetadata(model, source_type),
+    )
+
+
+class LegacyConsultationAgent:
+    def __init__(self, settings: Settings, client: OpenRouterClient) -> None:
+        self._settings = settings
+        self._client = client
+
+    async def execute(self, request: AgentRequest) -> AgentResult:
+        history = [{"direction": item.direction, "text": item.text} for item in request.history]
+        completion_received = False
+        try:
+            raw = await self._client.complete(
+                build_prompt(
+                    history=history,
+                    lead=request.state.lead,
+                    post=dict(request.business.post),
+                    source_type=request.metadata.source_type,
+                    knowledge=request.business.knowledge,
+                    dialogue_state={
+                        "payment_options_mentioned": request.state.payment_options_mentioned
+                    },
+                    reply_max_chars=self._settings.consultation_reply_max_chars,
+                    lead_field_max_chars=self._settings.lead_field_max_chars,
+                ),
+                model=request.metadata.model,
+            )
+            completion_received = True
+            consultation = parse_consultation(
+                raw, history, self._settings, known_lead=request.state.lead
+            )
+        except APIError as error:
+            return AgentResult(
+                AgentStatus.FAILED,
+                error=AgentError(
+                    error.service, error.code, error.status_code, error.definitely_not_sent
+                ),
+                completion_received=completion_received,
+            )
+        return AgentResult(
+            AgentStatus.SUCCESS,
+            draft=consultation.reply,
+            consultation=consultation,
+            completion_received=True,
+        )
+
+
+def create_orchestrator(settings: Settings, client: OpenRouterClient) -> MainOrchestrator:
+    registry = AgentRegistry()
+    registry.register(LEGACY_CONSULTATION, LegacyConsultationAgent(settings, client))
+    return MainOrchestrator(
+        AgentRuntime(registry), LegacyAgentRouter(), ResponseComposer(), ResponseValidator(settings)
+    )

@@ -7,6 +7,7 @@ from dataclasses import replace
 import httpx
 import pytest
 
+from ai_consultant_bot.ai_core.responses import ResponseComposer
 from ai_consultant_bot.config import Settings, load_settings
 from ai_consultant_bot.model_sandbox_panel import empty_test_state
 from ai_consultant_bot.storage import open_database
@@ -155,6 +156,50 @@ def test_staging_test_chat_requires_explicit_file_and_never_enables_umnico(
 
     asyncio.run(run())
     assert len(requests) == int(enabled)
+
+
+def test_admin_test_chat_rejects_unvalidated_composition(tmp_path, monkeypatch) -> None:
+    settings = sandbox_settings(tmp_path, openrouter_api_key="synthetic-key")
+    original = ResponseComposer.compose
+
+    def compose(self, result):
+        return replace(original(self, result), text="Unvalidated change")
+
+    monkeypatch.setattr(ResponseComposer, "compose", compose)
+    calls = []
+
+    def handler(request):
+        assert request.url.host == "openrouter.ai"
+        calls.append(request)
+        return completion("Ответ.", {"city": "Минск"})
+
+    app = create_app(settings, transport=httpx.MockTransport(handler))
+
+    async def run():
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://testserver"
+            ) as client:
+                response = await client.post(
+                    "/admin/test-chat/reply",
+                    headers={"Authorization": "Bearer synthetic-admin"},
+                    json={"text": "Минск", "state": empty_test_state()},
+                )
+                assert response.status_code == 409
+                assert response.json() == {"error_code": "invalid_composed_response"}
+            with open_database(settings.database_path, timeout=1) as db:
+                for table in (
+                    "chats",
+                    "messages",
+                    "leads",
+                    "jobs",
+                    "outgoing_attempts",
+                    "api_calls",
+                ):
+                    assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+
+    asyncio.run(run())
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize(

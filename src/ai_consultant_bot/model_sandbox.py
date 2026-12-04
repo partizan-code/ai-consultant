@@ -11,9 +11,9 @@ from pathlib import Path
 from dotenv import dotenv_values
 from loguru import logger
 
+from ai_consultant_bot.ai_core.legacy import build_legacy_request, create_orchestrator
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
-from ai_consultant_bot.consultation import build_prompt, parse_consultation
 from ai_consultant_bot.knowledge import KnowledgeBase, KnowledgeDocument
 from ai_consultant_bot.logging_config import configure_logging
 from ai_consultant_bot.openrouter import OpenRouterClient
@@ -113,20 +113,16 @@ class ModelDialogue:
             context.append(item)
             remaining -= len(item["text"])
         context.reverse()
-        raw = await client.complete(
-            build_prompt(
-                history=context,
-                lead=self.lead,
-                post={},
-                source_type="message",
-                knowledge=self.knowledge.documents,
-                dialogue_state={"payment_options_mentioned": self.payment_options_mentioned},
-                reply_max_chars=self.settings.consultation_reply_max_chars,
-                lead_field_max_chars=self.settings.lead_field_max_chars,
-            ),
+        request = build_legacy_request(
+            history=context,
+            lead=self.lead,
+            post={},
+            source_type="message",
+            knowledge=self.knowledge.documents,
+            dialogue_state={"payment_options_mentioned": self.payment_options_mentioned},
             model=self.settings.default_model,
         )
-        result = parse_consultation(raw, context, self.settings, known_lead=self.lead)
+        result = (await create_orchestrator(self.settings, client).run(request)).consultation
         fields = asdict(self.lead)
         fields.update(
             {key: value for key, value in asdict(result.lead).items() if value is not None}

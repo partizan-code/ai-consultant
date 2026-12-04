@@ -2,12 +2,16 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
 import pytest
 
+from ai_consultant_bot import model_sandbox
+from ai_consultant_bot.ai_core.responses import ResponseComposer
 from ai_consultant_bot.api_http import APIError
+from ai_consultant_bot.config import Settings
 from ai_consultant_bot.model_sandbox import ModelDialogue, load_model_settings
 from ai_consultant_bot.openrouter import OpenRouterClient
 
@@ -116,3 +120,84 @@ def test_invalid_model_response_does_not_advance_dialogue(tmp_path: Path) -> Non
     asyncio.run(run())
     assert dialogue.history == []
     assert dialogue.lead.city is None
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_core_failure_does_not_change_restored_state(tmp_path, monkeypatch, cancelled) -> None:
+    settings = Settings(
+        knowledge_base_path=tmp_path / "absent", database_path=tmp_path / "unused.sqlite3"
+    )
+    dialogue = ModelDialogue(settings)
+    dialogue.lead = model_sandbox.Lead(city="Минск")
+    dialogue.history = [{"direction": "incoming", "text": "Я из Минск"}]
+    dialogue.payment_options_mentioned = True
+    before = dialogue.state()
+    original = ResponseComposer.compose
+
+    def compose(self, result):
+        if cancelled:
+            raise asyncio.CancelledError
+        response = original(self, result)
+        return replace(response, text=" ", consultation=replace(response.consultation, reply=" "))
+
+    monkeypatch.setattr(ResponseComposer, "compose", compose)
+
+    class Client:
+        async def complete(self, messages, *, model):
+            return '{"reply":"Ответ.","lead":{"city":{"clear":"Забудьте город"}}}'
+
+    with pytest.raises(asyncio.CancelledError if cancelled else APIError):
+        asyncio.run(dialogue.reply("Забудьте город", Client()))
+    assert dialogue.state() == before
+    assert not settings.database_path.exists()
+
+
+@pytest.mark.parametrize("invalid_composition", [False, True])
+def test_cli_runs_common_core_with_explicit_test_settings(
+    tmp_path, monkeypatch, capsys, invalid_composition
+) -> None:
+    path = tmp_path / "model.env"
+    path.write_text(
+        "OPENROUTER_API_KEY=synthetic-cli-key\nMODEL_TEST_MODEL=cli/model\n", encoding="utf-8"
+    )
+    calls = []
+
+    def handler(request):
+        assert request.url.host == "openrouter.ai"
+        assert request.headers["Authorization"] == "Bearer synthetic-cli-key"
+        payload = json.loads(request.content)
+        assert payload["model"] == "cli/model"
+        calls.append(payload)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": '{"reply":"Тестовый ответ.","lead":{"city":"Минск"}}'
+                        },
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(
+        model_sandbox,
+        "OpenRouterClient",
+        lambda settings: OpenRouterClient(settings, transport=httpx.MockTransport(handler)),
+    )
+    if invalid_composition:
+        original = ResponseComposer.compose
+
+        def compose(self, result):
+            return replace(original(self, result), text="Different unvalidated text")
+
+        monkeypatch.setattr(ResponseComposer, "compose", compose)
+    monkeypatch.setattr(
+        "sys.argv", ["model_sandbox", "--env-file", str(path), "--message", "Минск"]
+    )
+    assert model_sandbox.main() == int(invalid_composition)
+    assert len(calls) == 1
+    assert ("Лейла: Тестовый ответ." in capsys.readouterr().out) is not invalid_composition
+    assert list(tmp_path.iterdir()) == [path]

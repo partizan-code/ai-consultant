@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from ai_consultant_bot.admin import set_pause
+from ai_consultant_bot.ai_core.responses import ResponseComposer
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.connectors.umnico import ingest_event
@@ -345,6 +346,42 @@ def test_generation_errors_do_not_save_lead_or_suggestion(settings: Settings, er
     assert rows(settings, "jobs")[0]["status"] == ("pending" if error == "cancel" else "failed")
     assert rows(settings, "leads") == []
     assert rows(settings, "api_calls")[0]["error_code"]
+    calls = rows(settings, "api_calls")
+    assert len(calls) == 1
+    assert calls[0]["status_code"] == (
+        200 if error in {"json", "lead"} else 500 if error == "http" else None
+    )
+
+
+@pytest.mark.parametrize("entry", ["job", "suggestion"])
+def test_final_validator_failure_prevents_saving_and_sending(settings, monkeypatch, entry) -> None:
+    if entry == "job":
+        activate(settings)
+    ingest_event(settings, event())
+    original = ResponseComposer.compose
+
+    def compose(self, result):
+        response = original(self, result)
+        text = "x" * (settings.consultation_reply_max_chars + 1)
+        return replace(response, text=text, consultation=replace(response.consultation, reply=text))
+
+    monkeypatch.setattr(ResponseComposer, "compose", compose)
+    requests = []
+
+    def handler(request):
+        requests.append(request.url.path)
+        assert request.url.path.endswith("chat/completions")
+        return completion(name="Анна")
+
+    with pytest.raises(APIError, match="invalid_composed_response"):
+        asyncio.run(process(settings, handler) if entry == "job" else suggest(settings, handler))
+    assert len(requests) == 1
+    assert rows(settings, "leads") == rows(settings, "outgoing_attempts") == []
+    calls = rows(settings, "api_calls")
+    assert len(calls) == 1 and calls[0]["status_code"] == 200
+    assert calls[0]["error_code"] == "invalid_composed_response"
+    if entry == "job":
+        assert rows(settings, "jobs")[0]["status"] == "failed"
 
 
 @pytest.mark.parametrize("state", [None, "sent", "unknown", "failed"])
