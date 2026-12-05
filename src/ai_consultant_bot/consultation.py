@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
+from typing import Literal
 
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.knowledge import KnowledgeDocument
 from ai_consultant_bot.openrouter import ChatMessage
 from ai_consultant_bot.phones import normalize_phone, parse_phone
+from ai_consultant_bot.sales_normalization import normalize_sales_field
 from ai_consultant_bot.storage import Lead
 
 SYSTEM_PROMPT = """# РОЛЬ
@@ -193,8 +195,11 @@ def parse_consultation(
     settings: Settings,
     *,
     known_lead: Lead | None = None,
+    normalization_profile: Literal["legacy", "sales"] = "legacy",
 ) -> Consultation:
     try:
+        if normalization_profile not in {"legacy", "sales"}:
+            raise ValueError
         if (
             len(raw)
             > 6 * (settings.consultation_reply_max_chars + 7 * settings.lead_field_max_chars) + 2000
@@ -231,6 +236,11 @@ def parse_consultation(
                 if (
                     operation not in {"set", "append"}
                     or key not in {"furniture_type", "dimensions"}
+                    or (
+                        normalization_profile == "sales"
+                        and key == "furniture_type"
+                        and operation == "append"
+                    )
                     or not isinstance(value, list)
                     or not 1 <= len(value) <= 8
                 ):
@@ -256,6 +266,18 @@ def parse_consultation(
                     )
                     continue
                 fields[key] = phone
+                continue
+            if normalization_profile == "sales" and key in {
+                "furniture_type",
+                "dimensions",
+                "budget",
+                "purchase_time",
+            }:
+                normalized = normalize_sales_field(
+                    key, evidence, history, previous=known[key], operation=operation
+                )
+                if normalized is not None and len(normalized) <= settings.lead_field_max_chars:
+                    fields[key] = normalized
                 continue
             previous = known[key] if operation == "append" else None
             parts = previous.split("; ") if previous else []

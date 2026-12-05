@@ -2,67 +2,63 @@
 
 [Главная](../README.md) · [Состояние и риски](ROADMAP.md) · [Запуск проверок](SETUP.md#проверки)
 
-Актуально на 5 декабря 2026 года. Основные возможности первой версии реализованы.
+Актуально на 6 декабря 2026 года. Основные возможности первой версии реализованы.
 Этот документ содержит текущую сводку готовности и границы проверки.
 
-## Текущий этап: расходы LLM по выполненным вызовам
+## Текущий этап: нормализация Sales Lead
 
 Разработка выполнена локально в режиме DEVELOPMENT в `main` от
-`f295ae692788b81470e8a01904c8b9ca572866ca`; исходные working tree и index были чистыми.
-Локально настроен upstream `origin/main`; удалённое состояние в этом этапе не проверялось.
+`a66f2e2e7ba890cd6346aa3a30c6b52b5e79f331`; исходные working tree и index были чистыми.
+Перед правками GitHub API подтвердил тот же HEAD `main`; актуальные `AGENTS.md`
+и `PYTHON_STANDARD.md` прочитаны из `partizan-code/codex-config`.
+Ветка и upstream `origin/main` сохранены.
 
-Единый `ModelUsage` передаёт фактические model/provider, токены, USD и generation ID
-из Chat Completions и Decisions. `complete_with_usage()` возвращает полный результат,
-а `complete()` по-прежнему возвращает строку за один сетевой запрос. Неизвестные
-данные остаются `None`, реальный `cost = 0` сохраняется. Метаданные полученного
-ответа переживают ошибки разбора Decision, Planner, Support и Legacy.
+Единственный парсер `parse_consultation()` получил явный параметр
+`normalization_profile="sales"`; стандартный `"legacy"` сохраняет прежнее поведение.
+Новые функции `sales_normalization.py` вызываются после проверки цитат по incoming
+и формируют частичный существующий `Lead`. Неподтверждённая цитата отклоняет весь
+ответ; неоднозначное подтверждённое значение пропускается отдельно от корректных
+полей. Проверки телефона, `null` и `clear` остаются общими.
 
-Диагностика содержит `llm_calls` и `usage_summary`. Расходы Decision, Planner,
-Support и Legacy учитываются по выполненной цепочке, без повторного суммирования
-Decision или одинакового generation ID. Итог стоимости доступен только при полном
-учёте; иначе панель показывает известную сумму и этапы с недоступной стоимостью.
-Для ошибки всей цепочки безопасная `usage_trace` передаётся только в HTTP 409
-административного тестового чата и показывается рядом с ошибкой. Бизнес-ответ,
-история и SQLite при этом не меняются. Подробности описаны в
-[панели](ADMIN_PANEL.md) и [архитектуре](ARCHITECTURE.md).
+Нормализуются шесть категорий мебели, размеры в сантиметрах, бюджет BYN и сроки
+в днях/месяцах. Размеры используют `Decimal`, сохраняют дробную точность и неизвестные
+оси как `0`; `append` объединяет или исправляет отдельные оси из `known_lead`,
+`set` заменяет обе. Ось одиночного числа можно определить по предыдущему вопросу
+ассистента, но новое число всегда поступает из incoming. Для категории мебели
+`append` запрещён. Полные правила и границы поддержки описаны в
+[архитектуре](ARCHITECTURE.md#данные-и-надёжность).
 
 Изменённые файлы этого этапа:
 
 | Каталог | Файлы |
 | --- | --- |
-| `src/ai_consultant_bot/` | `model_usage.py` (новый), `openrouter.py`, `model_sandbox_panel.py`, `panel_client.py`, `web.py` |
-| `src/ai_consultant_bot/ai_core/` | `contracts.py`, `decision.py`, `query_planner.py`, `knowledge.py`, `support.py`, `legacy.py`, `diagnostics.py`, `orchestrator.py`, `responses.py` (только метаданные ошибки, без правок ResponseValidator) |
-| `tests/` | `test_llm_usage.py` (новый), `test_api_clients.py`, `test_ai_core.py`, `test_decision.py`, `test_text_workflow.py`, `test_model_sandbox.py`, `test_panel.py`, `test_sandbox_chat.py` |
-| `docs/` | `ADMIN_PANEL.md`, `ARCHITECTURE.md`, `IMPLEMENTATION_PROGRESS.md` |
+| `src/ai_consultant_bot/` | `consultation.py`, `sales_normalization.py` (новый) |
+| `tests/` | `test_sales_normalization.py` (новый) |
+| `docs/` | `ARCHITECTURE.md`, `IMPLEMENTATION_PROGRESS.md` |
 
-Пример на **синтетических** данных, без реального запроса к OpenRouter:
+Проверены категории и словоформы, неоднозначности, миллиметры и дробные значения
+длиннее стандартной точности Decimal, оси и контекст вопросов, последовательное
+заполнение/исправление/замена размеров через существующий SQLite merge, бюджет,
+сроки, все `clear`/`null`, неподтверждённые и обрезанные цитаты, телефон и Legacy.
+Изолированный OpenRouter MockTransport проверяет переход структурированного ответа
+через тот же парсер. Целевые проверки вместе с тестами телефона, хранения,
+proxy, миграций и диагностики: **314 passed in 20.83s** на Windows, Python 3.13.18.
+Полный автономный `mise run test`: **1148 passed in 116.79s**, без предупреждений.
+Ruff lint и format-check трёх затронутых Python-файлов и `git diff --check` прошли.
 
-| Этап | Модель | Provider | Input | Output | USD |
-| --- | --- | --- | ---: | ---: | ---: |
-| Decision | typesafe/jev-1.13-test | decision-provider | 13 | 0 | 0.000013 |
-| Query Planner | actual/query_planner | actual-provider | 31 | 9 | 0.000017 |
-| Support | actual/support | actual-provider | 31 | 9 | 0.000017 |
+Проверки используют временный test-plugin: запрет реальных соединений AnyIO/HTTPX,
+чтения проектных `.env` и SQLite вне временного каталога, включая file URI.
+Настройки/секреты процесса очищены, каталоги pytest/uv изолированы; для полного
+запуска mise используется пустая временная глобальная конфигурация без hooks.
 
-`known_cost_usd = total_cost_usd = 0.000047`, `cost_complete = true`,
-`missing_cost_stages = []`, `total_input_tokens = 75`, `total_output_tokens = 18`.
-Если Support не вернул cost, `known_cost_usd = 0.000030`, `total_cost_usd = null`,
-`cost_complete = false`, `missing_cost_stages = ["support"]`.
-
-Итоговый полный `mise run test` на Windows, Python 3.13.18:
-**954 passed in 152.65s**, без предупреждений. Ruff lint и format-check прошли для
-всех 22 затронутых Python-файлов; `git diff --check` прошёл. В тестах использованы
-синтетические ответы, MockTransport/ASGI и headless AppTest. Временный test-plugin
-блокировал реальные соединения AnyIO/HTTPX, доступ к проектным `.env` и SQLite вне
-временного каталога; для pytest/uv использованы отдельные временные каталоги.
-Первоначальные сбои из-за прав стандартных каталогов и правил временного
-test-plugin устранены. Проверены успешные цепочки, fallback и ошибки парсинга,
-нулевой/неизвестный cost, ошибки HTTP, дедупликация, безопасный HTTP 409 и
-отсутствие Usage в клиентской истории и SQLite.
-
-Реальные внешние API, браузерные тесты и macOS/Linux не запускались.
-Промпты, маршрутизация, Retrieval, Evidence-контракты,
-ResponseValidator, база знаний, SQLite schema, модели и зависимости сохранены.
-Staging, commit, push и fetch не выполнялись; изменения остаются локальными.
+Границы: неизвестная ось, неоднозначные суммы `5,840`/`5.840`, диапазоны и календарные
+даты не записываются. Неподдерживаемые выражения требуют уточнения модели.
+Старый неканонический Legacy-размер нельзя дополнить одной осью без явной замены.
+Sales Specialist, Decision routing и подключение Sales к рабочим вызовам не входят
+в этот этап. Production routing, SYSTEM_PROMPT Legacy, `Lead`/`Consultation`,
+SQLite schema, база знаний и зависимости не менялись. Реальные внешние API,
+браузерные тесты и macOS/Linux не запускались. Изменения локальные;
+staging, commit, push и fetch не выполнялись.
 
 ## Предыдущий этап: точность процедур и контекст Support K03/K05.2
 
