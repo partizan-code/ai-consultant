@@ -44,7 +44,12 @@ from ai_consultant_bot.ai_core.routing import (
     TextWorkflowRouter,
 )
 from ai_consultant_bot.ai_core.runtime import AgentRuntime
-from ai_consultant_bot.ai_core.support import SupportSpecialist, parse_support
+from ai_consultant_bot.ai_core.support import (
+    DEFAULT_SUPPORT_SYSTEM_PROMPT,
+    SupportSpecialist,
+    build_support_prompt,
+    parse_support,
+)
 from ai_consultant_bot.ai_core.text_workflow import create_text_orchestrator
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
@@ -185,6 +190,14 @@ def test_delivery_retrieval_finds_substantive_sections_for_original_and_planned_
             assert "Уведомление о готовности и внесение остатка оплаты" in procedure
             assert "Согласование доставки и сборки" in procedure
             assert "100% оплаты" in tariffs.text
+        if case.case_id == "K06":
+            assembly = next(
+                item.text for item in evidence if item.text.startswith("## Занос и сборка дивана\n")
+            )
+            assert "Занос и сборка мягкой мебели" in assembly
+            assert "выполняются вместе с доставкой\nбез отдельной платы за сборку" in assembly
+            assert "Точный состав работ и особенности заноса подтверждает логистика" in assembly
+            assert "Доставка по Гомелю с заносом | 125 руб." in tariffs.text
 
 
 def test_independent_queries_preserve_procedure_and_contact_without_duplicate_evidence():
@@ -272,6 +285,7 @@ def test_mocked_delivery_workflow_distinguishes_retrieval_citations_and_reply(ca
             item["evidence_id"] for item in support_contexts[-1]["evidence"]
         ]
         assert result.text == case.reply
+        assert len(result.text) <= settings.consultation_reply_max_chars
         assert result.output.kind is SupportKind.ANSWER
         assert len(result.output.evidence_ids) == len(case.used_sections)
         assert set(result.output.evidence_ids) < {item.evidence_id for item in result.evidence}
@@ -282,8 +296,28 @@ def test_mocked_delivery_workflow_distinguishes_retrieval_citations_and_reply(ca
             assert "2500" not in result.text
             assert "Итог" in result.text or "итог" in result.text
         else:
-            assert result.text.index("остаток оплаты") < result.text.index("согласуйте")
-            assert "полной оплаты" in result.text
+            assert (
+                result.text.index("После уведомления о готовности")
+                < result.text.index("внесите остаток оплаты")
+                < result.text.index("затем согласуйте доставку и сборку со службой логистики")
+            )
+            assert "Доставка осуществляется после полной оплаты по договору." in result.text
+            assert "Конкретную дату подтвердит логистика." in result.text
+            # Full payment qualifies delivery, without adding a date-agreement prerequisite.
+            assert result.text.count("полной оплаты") == 1
+        if case.case_id == "K06":
+            for fact in (
+                "Доставка оплачивается",
+                "по Гомелю с заносом — 125 BYN",
+                "за пределами Гомеля — 3,50 BYN/км, минимум 85 BYN за выезд",
+                "Занос и сборка мягкой мебели выполняются вместе с доставкой "
+                "без дополнительной платы за сборку.",
+                "Погрузочно-разгрузочные работы при загородной доставке — отдельно, 55 BYN.",
+                "точный состав работ и особенности заноса подтвердит логистика",
+            ):
+                assert fact in result.text
+            # The surcharge belongs only to loading/unloading, not assembly.
+            assert result.text.count("55 BYN") == 1
         trace = sandbox_workflow_trace(result, DELIVERY_DOCUMENTS, retrieval)
         details = trace["knowledge_support"]
         assert details["support"]["selected_evidence_ids"] == result.output.evidence_ids
@@ -298,6 +332,37 @@ def test_mocked_delivery_workflow_distinguishes_retrieval_citations_and_reply(ca
 
     asyncio.run(run())
     assert planner_contexts[-1]["message"] == case.message
+
+
+def test_support_prompt_preserves_semantic_rules_and_keeps_business_facts_in_evidence():
+    request = request_data()
+    knowledge = search_knowledge(DATE_QUERIES, DELIVERY_DOCUMENTS)
+    messages = build_support_prompt(
+        request, knowledge, DEFAULT_SUPPORT_SYSTEM_PROMPT, Settings().consultation_reply_max_chars
+    )
+    instruction = " ".join(messages[0]["content"].split())
+    # Guard the instruction sent to Support; this does not evaluate model compliance.
+    for rule in (
+        "Учитывай все релевантные evidence",
+        "самостоятельную часть вопроса",
+        "существенные факты из выбранных evidence",
+        "Не пропускай важные условия",
+        "Отсутствие точных данных для расчёта не означает отсутствия опубликованных условий",
+        "сохраняй порядок действий из evidence",
+        "Сохраняй связь каждого условия с тем действием",
+        "Не переноси условие полной оплаты до доставки или отгрузки на согласование даты",
+        "Включай согласование доставки, сборки или монтажа",
+        "Различай доставку, занос, сборку, погрузочно-разгрузочные и дополнительные работы",
+        "Не смешивай состав и стоимость этих услуг",
+        "и сборка выполняются вместе с доставкой без дополнительной платы за сборку",
+        "что их подтверждает логистика",
+    ):
+        assert rule in instruction
+    context = json.loads(messages[1]["content"])
+    assert context["evidence"]
+    for fact in ("125", "3,50", "85", "55", "+375 (29) 611-84-22"):
+        assert fact not in instruction
+        assert any(fact in item["text"] for item in context["evidence"])
 
 
 @pytest.mark.parametrize(
