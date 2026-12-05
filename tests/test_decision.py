@@ -3,6 +3,7 @@
 import asyncio
 import json
 from dataclasses import asdict, replace
+from math import nextafter
 from unittest.mock import AsyncMock
 
 import httpx
@@ -10,7 +11,7 @@ import pytest
 from loguru import logger
 
 from ai_consultant_bot.admin import read_settings
-from ai_consultant_bot.ai_core.contracts import HistoryMessage, RoutingDecision
+from ai_consultant_bot.ai_core.contracts import HistoryMessage, QueryPlannerStatus, RoutingDecision
 from ai_consultant_bot.ai_core.decision import (
     DECISION_HISTORY_CHARS,
     DECISION_HISTORY_MESSAGES,
@@ -18,6 +19,7 @@ from ai_consultant_bot.ai_core.decision import (
     DecisionRouter,
     build_decisions_request,
 )
+from ai_consultant_bot.ai_core.diagnostics import workflow_trace
 from ai_consultant_bot.ai_core.legacy import build_legacy_request, create_orchestrator
 from ai_consultant_bot.ai_core.query_planner import KnowledgeQueryPlanner, parse_queries
 from ai_consultant_bot.ai_core.responses import OrchestrationError
@@ -319,6 +321,9 @@ def test_all_intents_use_only_allowlisted_workflows(intent):
         "missing_model",
         "wrong_container",
         "missing_noul",
+        "bad_probability_range",
+        "nan_probability",
+        "boolean_probability",
     ],
 )
 def test_invalid_typed_responses_fall_back(mutation):
@@ -362,6 +367,12 @@ def test_invalid_typed_responses_fall_back(mutation):
         raw["answers"] = []
     elif mutation == "missing_noul":
         del raw["answers"]["multiple_intents"]["noul"]
+    elif mutation == "bad_probability_range":
+        primary["probabilities"]["service"] = 1.01
+    elif mutation == "nan_probability":
+        primary["probabilities"]["service"] = float("nan")
+    elif mutation == "boolean_probability":
+        primary["probabilities"]["service"] = True
     client = AsyncMock(spec=OpenRouterClient)
     client.decisions.return_value = raw
     result = asyncio.run(DecisionRouter(Settings(), client).decide(request_data()))
@@ -394,6 +405,58 @@ def test_optional_confidence_probability_fallback_and_cost(confidence, probabili
     result = asyncio.run(DecisionRouter(Settings(), client).decide(request_data()))
     assert result.response.usage.cost is None
     assert TextWorkflowRouter().route(result.decision) == expected
+
+
+@pytest.mark.parametrize(
+    "probability,confidence,effective,expected",
+    [
+        (0.80, None, 0.76, LEGACY_PLAN),
+        (5 / 6, None, 0.80, SUPPORT_PLAN),
+        (nextafter(5 / 6, 0), None, nextafter(0.80, 0), LEGACY_PLAN),
+        (0.90, None, 0.88, SUPPORT_PLAN),
+        (1 / 6, None, 0.0, LEGACY_PLAN),
+        (1.0, 0.79, 0.79, LEGACY_PLAN),
+        (0.80, 0.80, 0.80, SUPPORT_PLAN),
+    ],
+)
+def test_jev_choice_confidence_uses_distribution_and_preserves_boundary(
+    probability, confidence, effective, expected
+):
+    raw = decision_response_data()
+    primary = raw["answers"]["primary_intent"]
+    primary["probabilities"] = {
+        key: probability
+        if key == primary["choice"] or probability == 1 / 6
+        else (1 - probability) / 5
+        for key in primary["probabilities"]
+    }
+    if confidence is None:
+        del primary["confidence"]
+    else:
+        primary["confidence"] = confidence
+    client = AsyncMock(spec=OpenRouterClient)
+    client.decisions.return_value = raw
+    settings = Settings()
+    assert settings.decision_min_confidence == 0.80
+    result = asyncio.run(DecisionRouter(settings, client).decide(request_data()))
+    assert result.error_code is None and result.completion_received
+    assert result.confidence == pytest.approx(effective)
+    assert TextWorkflowRouter().route(result.decision) == expected
+
+
+@pytest.mark.parametrize("confidence", [None, 0.99])
+def test_unknown_decisions_model_has_no_assumed_jev_confidence(confidence):
+    raw = decision_response_data()
+    raw["model"] = "other/decision-model"
+    if confidence is None:
+        del raw["answers"]["primary_intent"]["confidence"]
+    else:
+        raw["answers"]["primary_intent"]["confidence"] = confidence
+    client = AsyncMock(spec=OpenRouterClient)
+    client.decisions.return_value = raw
+    result = asyncio.run(DecisionRouter(Settings(), client).decide(request_data()))
+    assert result.confidence is None and result.completion_received
+    assert TextWorkflowRouter().route(result.decision) == LEGACY_PLAN
 
 
 @pytest.mark.parametrize("key", ["needs_clarification", "multiple_intents"])
@@ -511,6 +574,7 @@ def test_query_planner_strict_parser_and_original_text_fallback(raw):
     client.complete.return_value = raw
     plan = asyncio.run(KnowledgeQueryPlanner(Settings(), client).plan(request_data()))
     assert plan.queries == (request_data().message,) and plan.completion_received
+    assert plan.status is QueryPlannerStatus.ORIGINAL_TEXT_FALLBACK
 
 
 def test_service_planner_and_support_use_chat_and_support_model_production_is_legacy():
@@ -540,6 +604,13 @@ def test_service_planner_and_support_use_chat_and_support_model_production_is_le
         async with OpenRouterClient(settings, transport=httpx.MockTransport(handler)) as client:
             result = await create_text_orchestrator(settings, client).run(request_data())
             assert result.agent_id == "knowledge_support"
+            assert result.steps[0].result.output.query_planner_status is QueryPlannerStatus.PLANNED
+            trace = workflow_trace(result, request_data().business.knowledge)
+            assert trace["steps"][2] == {
+                "stage": "knowledge",
+                "status": "success",
+                "query_planner_status": "planned",
+            }
             prod = await create_orchestrator(settings, client).run(request_data())
             assert prod.routing is None and prod.agent_id == "legacy_consultation"
 
@@ -627,7 +698,9 @@ def test_specialists_keep_original_private_request(private_request, workflow):
     assert original.message == text and original.history[0].text == text
 
 
-@pytest.mark.parametrize("failure", ["format", "provider", "transport"])
+@pytest.mark.parametrize(
+    "failure", ["format", "provider", "transport", "timeout", "json", "contract"]
+)
 def test_planner_error_retrieves_original_question_without_retry(failure):
     calls = []
 
@@ -640,7 +713,13 @@ def test_planner_error_retrieves_original_question_without_retry(failure):
             if failure == "provider":
                 return httpx.Response(503)
             if failure == "transport":
-                raise httpx.ReadTimeout("synthetic")
+                raise httpx.ReadTimeout("private-exception")
+            if failure == "timeout":
+                raise TimeoutError("private-exception")
+            if failure == "json":
+                return httpx.Response(200, text="private-invalid-json")
+            if failure == "contract":
+                return httpx.Response(200, json={"private-provider-response": "secret"})
             return completion({"knowledge_queries": []})
         context = json.loads(body["messages"][1]["content"])
         assert context["evidence"][0]["source"] == "salon.md"
@@ -659,23 +738,59 @@ def test_planner_error_retrieves_original_question_without_retry(failure):
                 request_data("Какой адрес?")
             )
         assert result.agent_id == "knowledge_support"
-        assert result.steps[0].result.completion_received is (failure == "format")
+        assert result.steps[0].result.completion_received is (
+            failure in ("format", "json", "contract")
+        )
+        assert (
+            result.steps[0].result.output.query_planner_status
+            is QueryPlannerStatus.ORIGINAL_TEXT_FALLBACK
+        )
+        trace = workflow_trace(result, request_data().business.knowledge)
+        assert trace["steps"] == [
+            {"stage": "decision", "status": "success"},
+            {"stage": "routing", "status": "success"},
+            {
+                "stage": "knowledge",
+                "status": "success",
+                "query_planner_status": "original_text_fallback",
+            },
+            {"stage": "support", "status": "success"},
+            {"stage": "composition", "status": "success"},
+            {"stage": "validation", "status": "success"},
+        ]
+        assert "private-" not in json.dumps(trace)
 
     asyncio.run(run())
     assert len(calls) == 3
 
 
 @pytest.mark.parametrize("cancelled", [True, False])
-def test_planner_unexpected_error_and_cancellation_stop_workflow(cancelled):
+@pytest.mark.parametrize("stage", ["context", "completion", "parsing"])
+def test_planner_unexpected_error_and_cancellation_stop_workflow(monkeypatch, cancelled, stage):
     client = AsyncMock(spec=OpenRouterClient)
     client.decisions.return_value = decision_response_data()
-    client.complete.side_effect = asyncio.CancelledError if cancelled else RuntimeError("private")
+
+    def fail(*args, **kwargs):
+        raise asyncio.CancelledError if cancelled else RuntimeError("private")
+
+    if stage == "completion":
+        client.complete.side_effect = fail
+    else:
+        client.complete.return_value = json.dumps({"knowledge_queries": ["адрес"]})
+        monkeypatch.setattr(
+            "ai_consultant_bot.ai_core.query_planner."
+            + ("prepare_decision_context" if stage == "context" else "parse_queries"),
+            fail,
+        )
     with pytest.raises(asyncio.CancelledError if cancelled else OrchestrationError) as caught:
         asyncio.run(create_text_orchestrator(Settings(), client).run(request_data()))
     if not cancelled:
         assert caught.value.code == "query_planner_internal_error"
         assert caught.value.completion_received
-    client.complete.assert_awaited_once()
+    if stage == "context":
+        client.complete.assert_not_awaited()
+    else:
+        client.complete.assert_awaited_once()
 
 
 def test_rejected_decision_is_counted_even_if_legacy_provider_fails():

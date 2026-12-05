@@ -31,6 +31,10 @@ AGENT_STATUS_LABELS = {
     "insufficient_evidence": "Недостаточно данных",
     "failed": "Ошибка",
 }
+QUERY_PLANNER_STATUS_LABELS = {
+    "planned": "Поисковые запросы подготовлены",
+    "original_text_fallback": "Использованы исходное очищенное сообщение и история",
+}
 
 
 def show_agent_work(trace: dict | None) -> None:
@@ -58,6 +62,9 @@ def show_agent_work(trace: dict | None) -> None:
             label = AGENT_STAGE_LABELS.get(step["stage"], step["stage"])
             status = AGENT_STATUS_LABELS.get(step["status"], step["status"])
             st.text(f"{index}. {label} — {status}")
+            planner_status = QUERY_PLANNER_STATUS_LABELS.get(step.get("query_planner_status"))
+            if planner_status is not None:
+                st.text(f"Планирование запросов (Planner): {planner_status}")
         st.caption("Использованные источники")
         for source in trace["sources"]:
             st.text(f"{source['source']} · {source['evidence_id']}")

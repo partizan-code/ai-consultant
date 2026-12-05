@@ -120,9 +120,15 @@ class Evidence:
     relevance: float
 
 
+class QueryPlannerStatus(StrEnum):
+    PLANNED = "planned"
+    ORIGINAL_TEXT_FALLBACK = "original_text_fallback"
+
+
 @dataclass(frozen=True)
 class KnowledgeOutput:
     evidence: tuple[Evidence, ...] = ()
+    query_planner_status: QueryPlannerStatus | None = None
 
 
 class SupportKind(StrEnum):
@@ -302,7 +308,11 @@ def valid_output(output: object) -> bool:
         return valid_consultation(output.consultation)
     if isinstance(output, KnowledgeOutput):
         return (
-            isinstance(output.evidence, tuple)
+            (
+                output.query_planner_status is None
+                or isinstance(output.query_planner_status, QueryPlannerStatus)
+            )
+            and isinstance(output.evidence, tuple)
             and all(
                 isinstance(item, Evidence)
                 and isinstance(item.evidence_id, str)

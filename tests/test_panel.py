@@ -252,8 +252,15 @@ def test_test_chat_backend_failure_keeps_draft_and_dialogue(
     assert app.session_state["test_chat_state"]["history"] == []
 
 
+@pytest.mark.parametrize(
+    "planner_status,planner_label",
+    [
+        ("planned", "Поисковые запросы подготовлены"),
+        ("original_text_fallback", "Использованы исходное очищенное сообщение и история"),
+    ],
+)
 def test_agent_diagnostics_belong_to_each_reply_and_clear_with_test_chat(
-    backend: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    backend: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, planner_status, planner_label
 ) -> None:
     from copy import deepcopy
 
@@ -276,10 +283,22 @@ def test_agent_diagnostics_belong_to_each_reply_and_clear_with_test_chat(
                 "workflow_id": "knowledge_support" if index == 1 else "legacy_consultation",
                 "status": "success",
                 "steps": [
+                    {"stage": "decision", "status": "success" if index == 1 else "fallback"},
+                    *(
+                        [
+                            {
+                                "stage": "knowledge",
+                                "status": "success",
+                                "query_planner_status": planner_status,
+                            }
+                        ]
+                        if index == 1
+                        else []
+                    ),
                     {
                         "stage": "support" if index == 1 else "legacy_consultation",
                         "status": "success",
-                    }
+                    },
                 ],
                 "sources": [{"source": "service.md", "evidence_id": "evidence-1"}]
                 if index == 1
@@ -301,8 +320,12 @@ def test_agent_diagnostics_belong_to_each_reply_and_clear_with_test_chat(
     second = " ".join(item.value for item in app.chat_message[3].text)
     assert "request-1" in first and "request-2" not in first
     assert "knowledge_support" in first and "service.md · evidence-1" in first
+    assert f"Планирование запросов (Planner): {planner_label}" in first
+    assert "Переход к Legacy" not in first
     assert "request-2" in second and "request-1" not in second
     assert "legacy_consultation" in second and "catalog.md" in second
+    assert "Decision Layer — Переход к Legacy" in second
+    assert "Планирование запросов (Planner)" not in second
     assert any("не отмечает использованные" in item.value for item in app.chat_message[3].caption)
     assert "trace" not in calls[1]["state"]
     app.run()

@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass
 import httpx
 from loguru import logger
 
-from ai_consultant_bot.ai_core.contracts import AgentRequest
+from ai_consultant_bot.ai_core.contracts import AgentRequest, QueryPlannerStatus
 from ai_consultant_bot.ai_core.decision import prepare_decision_context
 from ai_consultant_bot.ai_core.responses import OrchestrationError
 from ai_consultant_bot.ai_core.routing import MAX_KNOWLEDGE_QUERIES, MAX_QUERY_CHARS
@@ -62,6 +62,7 @@ def parse_queries(raw: str) -> tuple[str, ...]:
 class QueryPlan:
     queries: tuple[str, ...]
     completion_received: bool
+    status: QueryPlannerStatus
 
 
 class KnowledgeQueryPlanner:
@@ -77,6 +78,7 @@ class KnowledgeQueryPlanner:
 
     async def plan(self, request: AgentRequest) -> QueryPlan:
         received = False
+        status = QueryPlannerStatus.PLANNED
         stage = "context"
         try:
             context = prepare_decision_context(request)
@@ -100,6 +102,7 @@ class KnowledgeQueryPlanner:
             stage = "parsing"
             queries = parse_queries(raw)
         except (APIError, httpx.HTTPError, TimeoutError) as error:
+            status = QueryPlannerStatus.ORIGINAL_TEXT_FALLBACK
             if isinstance(error, APIError):
                 received = (
                     received
@@ -136,4 +139,4 @@ class KnowledgeQueryPlanner:
             raise OrchestrationError(
                 "ai_core", "query_planner_internal_error", completion_received=received
             ) from None
-        return QueryPlan(queries, received)
+        return QueryPlan(queries, received, status)

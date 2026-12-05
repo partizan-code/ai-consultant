@@ -25,6 +25,7 @@ from ai_consultant_bot.decisions import (
     DecisionsResponse,
     NoulAnswer,
     NoulQuestion,
+    choice_confidence,
     parse_decisions_response,
 )
 from ai_consultant_bot.openrouter import OpenRouterClient
@@ -150,9 +151,7 @@ def apply_decision_thresholds(
         or not isinstance(multiple, NoulAnswer)
     ):
         return RoutingDecision("ambiguous", LEGACY_CONSULTATION, (), True, "decision_error"), None
-    confidence = primary.confidence
-    if confidence is None and primary.probabilities is not None:
-        confidence = primary.probabilities[primary.choice]
+    confidence = choice_confidence(primary, response.model)
     needs_clarification = clarify.noul >= NOUL_POSITIVE_THRESHOLD
     unsafe = (
         needs_clarification

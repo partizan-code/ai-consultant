@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 
 from ai_consultant_bot.ai_core.contracts import (
+    KnowledgeOutput,
     LegacyConsultationOutput,
     OrchestrationResult,
     SupportOutput,
@@ -50,7 +51,16 @@ def workflow_trace(result: OrchestrationResult, knowledge: Sequence[KnowledgeDoc
             ),
             {"stage": "routing", "status": "success"},
             *(
-                {"stage": step.agent_id, "status": step.result.status.value}
+                {
+                    "stage": step.agent_id,
+                    "status": step.result.status.value,
+                    **(
+                        {"query_planner_status": step.result.output.query_planner_status.value}
+                        if isinstance(step.result.output, KnowledgeOutput)
+                        and step.result.output.query_planner_status is not None
+                        else {}
+                    ),
+                }
                 for step in result.steps
             ),
             {"stage": "composition", "status": "success"},

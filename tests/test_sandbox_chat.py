@@ -272,7 +272,10 @@ def test_model_test_file_setting_is_explicit_and_can_be_cleared(tmp_path) -> Non
 
 
 @pytest.mark.parametrize("kind", ["legacy", "answer", "clarification", "insufficient_information"])
-def test_test_chat_trace_is_request_local_and_does_not_expose_payloads(tmp_path, kind) -> None:
+@pytest.mark.parametrize("planner_fallback", [False, True])
+def test_test_chat_trace_is_request_local_and_does_not_expose_payloads(
+    tmp_path, kind, planner_fallback
+) -> None:
     settings = sandbox_settings(tmp_path, openrouter_api_key="private-key-marker")
     settings.knowledge_base_path.mkdir()
     (settings.knowledge_base_path / "service.md").write_text(
@@ -284,7 +287,10 @@ def test_test_chat_trace_is_request_local_and_does_not_expose_payloads(tmp_path,
 
     def handler(request):
         if is_query_planner(json.loads(request.content)):
-            return planner_completion()
+            assert kind != "legacy"
+            if planner_fallback:
+                return httpx.Response(503, text="private-provider-marker")
+            return planner_completion(("доставка private-query-marker",))
         if is_decision(json.loads(request.content)):
             return decision_completion(
                 workflow="legacy_consultation" if kind == "legacy" else "knowledge_support",
@@ -348,6 +354,11 @@ def test_test_chat_trace_is_request_local_and_does_not_expose_payloads(tmp_path,
                     state = body["state"]
                     assert "trace" not in state
                     assert all(set(item) == {"direction", "text"} for item in state["history"])
+                    assert "query_planner_status" not in json.dumps(state)
+            with open_database(settings.database_path, timeout=1) as db:
+                for table in ("chats", "messages", "leads", "jobs", "api_calls"):
+                    assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+                assert "query_planner_status" not in " ".join(db.iterdump())
 
     sink = logger.add(lambda message: records.append(message.record))
     try:
@@ -375,6 +386,14 @@ def test_test_chat_trace_is_request_local_and_does_not_expose_payloads(tmp_path,
             "validation",
         ]
         assert trace["steps"][-3]["status"] == expected_status
+        if kind == "legacy":
+            assert all("query_planner_status" not in step for step in trace["steps"])
+        else:
+            assert trace["steps"][2] == {
+                "stage": "knowledge",
+                "status": "success",
+                "query_planner_status": "original_text_fallback" if planner_fallback else "planned",
+            }
         if kind == "answer":
             assert trace["sources"] == [
                 {
@@ -410,7 +429,7 @@ def test_test_chat_trace_is_request_local_and_does_not_expose_payloads(tmp_path,
     diagnostic_output = json.dumps(traces) + str(
         [(record["message"], record["extra"]) for record in records]
     )
-    for marker in ("message", "reply", "prompt", "knowledge", "lead", "key"):
+    for marker in ("message", "reply", "prompt", "knowledge", "lead", "key", "provider", "query"):
         assert f"private-{marker}-marker" not in diagnostic_output
 
 

@@ -14,6 +14,7 @@ from ai_consultant_bot.ai_core.contracts import (
     AgentStatus,
     Evidence,
     KnowledgeOutput,
+    QueryPlannerStatus,
     RoutingDecision,
     StepResult,
     SupportKind,
@@ -137,6 +138,13 @@ def test_no_knowledge_is_successful_and_empty(query):
     assert result.status is AgentStatus.SUCCESS
     assert result.output == KnowledgeOutput()
     assert not result.completion_received
+    assert result.output.query_planner_status is None
+
+
+@pytest.mark.parametrize("status", [*QueryPlannerStatus, None, "planned", "private-query"])
+def test_knowledge_planner_metadata_accepts_only_typed_status(status):
+    result = AgentResult(AgentStatus.SUCCESS, KnowledgeOutput(query_planner_status=status))
+    assert valid_result(result) is (status is None or isinstance(status, QueryPlannerStatus))
 
 
 def test_search_ranks_phrase_and_heading_over_incidental_words():

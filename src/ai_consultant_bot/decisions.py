@@ -51,6 +51,19 @@ class ChoiceAnswer:
     type: Literal["choice"] = "choice"
 
 
+def choice_confidence(answer: ChoiceAnswer, model: str) -> float | None:
+    """Use validated Jev data; other models need a documented confidence policy."""
+    if not model.startswith("typesafe/jev-"):
+        return None
+    if answer.confidence is not None:
+        return answer.confidence
+    if answer.probabilities is None or len(answer.probabilities) < 2:
+        return None
+    # https://docs.typesafe.ai/confidence — full distribution validated by the parser.
+    baseline = 1 / len(answer.probabilities)
+    return (max(answer.probabilities.values()) - baseline) / (1 - baseline)
+
+
 @dataclass(frozen=True)
 class NoulAnswer:
     noul: float

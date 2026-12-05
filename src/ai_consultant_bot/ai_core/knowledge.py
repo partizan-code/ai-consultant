@@ -3,6 +3,7 @@
 import re
 from collections import Counter
 from collections.abc import Iterator, Sequence
+from dataclasses import replace
 from hashlib import sha256
 from math import log
 from typing import Protocol
@@ -135,14 +136,19 @@ class KnowledgeSpecialist:
                 AgentStatus.FAILED, error=AgentError("ai_core", "missing_routing_decision")
             )
         received = False
+        planner_status = None
         queries = decision.knowledge_queries
         if self._planner is not None:
             plan = await self._planner.plan(request)
             queries, received = plan.queries, plan.completion_received
+            planner_status = plan.status
         elif not queries:
             queries = (request.message,)
         return AgentResult(
             AgentStatus.SUCCESS,
-            self._retriever.retrieve(queries, request.business.knowledge),
+            replace(
+                self._retriever.retrieve(queries, request.business.knowledge),
+                query_planner_status=planner_status,
+            ),
             completion_received=received,
         )

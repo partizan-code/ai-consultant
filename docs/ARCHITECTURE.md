@@ -228,8 +228,13 @@ Chat Completions остаётся в `complete()` для Legacy, Planner и Supp
 `legacy_consultation`. Уточнение или несколько намерений при Noul >= 0.5,
 недостаточная уверенность и вероятность ambiguous >= 0.5 оставляют Legacy.
 `decision_min_confidence` по умолчанию 0.80, диапазон [0, 1]. Используется Choice
-confidence, а при его отсутствии — probability выбранной категории. Если нет обоих,
-выбирается Legacy. Confidence не гарантирует правильность ответа; 0.80 — предварительный
+confidence Jev; при его отсутствии из полного проверенного распределения вычисляется
+`(p_max - 1/n) / (1 - 1/n)` по [формуле TypeSafe](https://docs.typesafe.ai/confidence).
+При шести категориях вероятность 0.80 даёт confidence 0.76 и Legacy; `p_max = 5/6`
+даёт 0.80 и проходит существующую границу `>=`. Возвращённый confidence имеет
+приоритет. При отсутствии обеих пригодных оценок или неизвестной семантике модели
+(поддерживается семейство `typesafe/jev-*`) выбирается Legacy. Confidence не
+гарантирует правильность ответа; 0.80 — предварительный
 порог прототипа, его и Noul 0.5 нужно уточнять на размеченных диалогах LEX'S.
 
 `DecisionsRequest`, `ChoiceQuestion`, `NoulQuestion`, `ChoiceAnswer`, `NoulAnswer`,
@@ -322,6 +327,15 @@ LLM выполняет смысловое планирование запрос�
 на маршруте `knowledge_support`, не вызывается для Legacy. Затем Python вызывает
 `KnowledgeRetriever.retrieve(queries, documents)`. Knowledge не пишет ответ клиенту.
 Интерфейс допускает будущую замену backend без изменения Workflow.
+
+`QueryPlan.status` и `KnowledgeOutput.query_planner_status` передают только
+`QueryPlannerStatus.PLANNED` или `ORIGINAL_TEXT_FALLBACK`; без Planner статус `None`.
+В `workflow_trace` статус находится внутри шага Knowledge, в поле
+`query_planner_status`: `planned` или `original_text_fallback`. Панель показывает
+успешную подготовку запросов либо использование исходного очищенного сообщения
+и истории. Это не отдельный бизнес-специалист и не переход Decision в Legacy.
+Тексты запросов, сообщения, история, промпты, ответы провайдера и исключения в эту
+диагностику не входят; статус не сохраняется в истории диалога или SQLite.
 
 `LocalKnowledgeRetriever` использует снимок `KnowledgeBase.documents`, NFKC,
 регистр, «ё» и общую токенизацию. Лексические префиксы до пяти символов позволяют
