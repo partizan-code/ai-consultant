@@ -64,10 +64,12 @@ class LegacyConsultationAgent:
         settings: Settings,
         client: OpenRouterClient,
         *,
+        system_prompt_extension: str = "",
         ambiguous_system_instruction: str = "",
     ) -> None:
         self._settings = settings
         self._client = client
+        self._system_prompt_extension = system_prompt_extension
         self._ambiguous_system_instruction = ambiguous_system_instruction
 
     async def execute(self, request: AgentRequest) -> AgentResult:
@@ -86,11 +88,19 @@ class LegacyConsultationAgent:
                     },
                     reply_max_chars=self._settings.consultation_reply_max_chars,
                     lead_field_max_chars=self._settings.lead_field_max_chars,
-                    system_prompt_extension=(
-                        self._ambiguous_system_instruction
-                        if request.routing_decision is not None
-                        and request.routing_decision.intent == "ambiguous"
-                        else ""
+                    system_prompt_extension="\n\n".join(
+                        instruction
+                        for instruction in (
+                            self._system_prompt_extension,
+                            self._ambiguous_system_instruction
+                            if request.routing_decision is not None
+                            and (
+                                request.routing_decision.intent == "ambiguous"
+                                or request.routing_decision.needs_clarification
+                            )
+                            else "",
+                        )
+                        if instruction
                     ),
                 ),
                 model=request.metadata.model,

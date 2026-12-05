@@ -1,17 +1,24 @@
 """Model output contracts, evidence and safe behavior without matching business facts."""
 
+import asyncio
 import json
+from dataclasses import asdict
 
+import httpx
 import pytest
 
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.consultation import (
+    TEST_LEGACY_PAYMENT_INSTRUCTION,
     build_prompt,
     parse_consultation,
 )
 from ai_consultant_bot.knowledge import KnowledgeDocument
+from ai_consultant_bot.model_sandbox import ModelDialogue
+from ai_consultant_bot.openrouter import OpenRouterClient
 from ai_consultant_bot.storage import Lead
+from tests.decision_fixtures import decision_response_data, is_decision
 
 
 def test_optional_system_extension_preserves_default_prompt_and_untrusted_payload() -> None:
@@ -21,6 +28,119 @@ def test_optional_system_extension_preserves_default_prompt_and_untrusted_payloa
     extended = build_prompt(**kwargs, system_prompt_extension="Trusted workflow instruction")
     assert extended[0]["content"] == original[0]["content"] + "\n\nTrusted workflow instruction"
     assert extended[1:] == original[1:]
+
+
+PAYMENT_KNOWLEDGE = KnowledgeDocument(
+    "synthetic-payment.md",
+    "Оплата: 50% при заключении договора, остаток после уведомления о готовности, "
+    "до согласования отгрузки. Доставка после полной оплаты. "
+    "Халва: 2 месяца, без переплаты и первого взноса. Применимость к заказу "
+    "подтверждается при оформлении. FUN: 6 месяцев; данных о взносе и переплате нет.",
+)
+
+
+@pytest.mark.parametrize(
+    "question,reply",
+    [
+        (
+            "Как оплачивается заказ? Сколько нужно внести при оформлении?",
+            "При заключении договора вносится 50%. Остаток оплачивается после уведомления "
+            "о готовности, до согласования отгрузки. Доставка осуществляется после полной оплаты.",
+        ),
+        ("Какой аванс?", "Аванс при заключении договора составляет 50%."),
+        (
+            "Когда платить остаток?",
+            "Остаток оплачивается после уведомления о готовности, до согласования отгрузки.",
+        ),
+        ("Привезут до полной оплаты?", "Доставка осуществляется после полной оплаты."),
+        (
+            "Можно оплатить диван картой Халва? На сколько месяцев? Есть ли переплата "
+            "и первый взнос?",
+            "По Халве доступна рассрочка на 2 месяца без переплаты и первого взноса. "
+            "Применимость к вашему заказу подтверждается при оформлении.",
+        ),
+        (
+            "На сколько месяцев Халва?",
+            "По Халве опубликован срок 2 месяца. Применимость к заказу подтверждается при оформлении.",
+        ),
+        (
+            "У Халвы есть первый взнос?",
+            "По Халве первого взноса нет. Применимость к заказу подтверждается при оформлении.",
+        ),
+        (
+            "Есть ли переплата по Халве?",
+            "По Халве переплаты нет. Применимость к заказу подтверждается при оформлении.",
+        ),
+        (
+            "Как оплатить без рассрочки?",
+            "При заключении договора вносится 50%, остаток "
+            "после уведомления о готовности, до согласования отгрузки. Доставка после полной оплаты.",
+        ),
+        (
+            "А какие условия по FUN?",
+            "По FUN опубликован срок 6 месяцев. Условия первого взноса и переплаты "
+            "нужно уточнить для выбранной программы и заказа.",
+        ),
+    ],
+)
+def test_test_workflow_payment_prompt_and_synthetic_replies(question, reply):
+    """Verify instructions, KB payload and validated replies, not real model compliance."""
+    settings = Settings(openrouter_api_key="synthetic-key")
+    dialogue = ModelDialogue(settings, knowledge=(PAYMENT_KNOWLEDGE,))
+    dialogue.payment_options_mentioned = True
+    calls = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        if is_decision(body):
+            raw = decision_response_data(intent="service", needs_clarification=True)
+            return httpx.Response(200, json=raw)
+        system = body["messages"][0]["content"]
+        assert TEST_LEGACY_PAYMENT_INSTRUCTION in system
+        for rule in (
+            "аванс при заключении договора",
+            "остаток после уведомления о готовности",
+            "внесения относительно согласования отгрузки",
+            "доставки после полной оплаты",
+            "вопрос только об одном этапе",
+            "Не смешивай обычную оплату заказа",
+            "срок, наличие или отсутствие\nпервого взноса",
+            "наличие или отсутствие переплаты",
+            "подтверждения\nприменимости к заказу",
+            "Не переноси условия Халвы",
+            "Не обещай\nодобрение банком",
+            "Не придумывай сроки, комиссии",
+            "Все коммерческие факты и суммы бери исключительно из текущего knowledge",
+        ):
+            assert rule in system
+        assert "50%" not in system and "2 месяца" not in system and "6 месяцев" not in system
+        assert json.loads(body["messages"][1]["content"]) == {
+            "knowledge": [asdict(PAYMENT_KNOWLEDGE)]
+        }
+        assert json.loads(body["messages"][2]["content"])["history"] == [
+            {"direction": "incoming", "text": question}
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps({"reply": reply, "lead": {}})},
+                    }
+                ]
+            },
+        )
+
+    async def run():
+        async with OpenRouterClient(settings, transport=httpx.MockTransport(handler)) as client:
+            return await dialogue.reply_result(question, client)
+
+    result = asyncio.run(run())
+    assert len(calls) == 2 and result.agent_id == "legacy_consultation"
+    assert result.text == reply and dialogue.history[-1]["text"] == reply
+    assert dialogue.lead == Lead() and dialogue.payment_options_mentioned
 
 
 @pytest.mark.parametrize(

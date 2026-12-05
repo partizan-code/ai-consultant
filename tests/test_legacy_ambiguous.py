@@ -18,7 +18,7 @@ from ai_consultant_bot.ai_core.text_workflow import (
     create_text_orchestrator,
 )
 from ai_consultant_bot.config import Settings
-from ai_consultant_bot.consultation import build_prompt
+from ai_consultant_bot.consultation import TEST_LEGACY_PAYMENT_INSTRUCTION, build_prompt
 from ai_consultant_bot.knowledge import KnowledgeDocument
 from ai_consultant_bot.model_sandbox import ModelDialogue
 from ai_consultant_bot.openrouter import OpenRouterClient
@@ -40,6 +40,10 @@ def completion(data):
     )
 
 
+@pytest.mark.parametrize(
+    "intent,clarify",
+    [("ambiguous", 0.0), ("service", 0.57)],
+)
 @pytest.mark.parametrize(
     "previous,current,reply",
     [
@@ -66,9 +70,16 @@ def completion(data):
             "А сколько стоит доставка этого дивана?",
             "Стоимость доставки дивана нужно уточнить у логистики.",
         ),
+        (
+            [{"direction": "incoming", "text": "Сколько стоит доставка в Минск?"}],
+            "Теперь хочу узнать цену дивана БРУНО.",
+            "Точную стоимость комплектации БРУНО нужно уточнить у менеджера.",
+        ),
     ],
 )
-def test_synthetic_ambiguous_continuations_keep_context_and_lead(previous, current, reply):
+def test_synthetic_ambiguous_continuations_keep_context_and_lead(
+    previous, current, reply, intent, clarify
+):
     settings = Settings(openrouter_api_key="synthetic-key")
     dialogue = ModelDialogue(settings, knowledge=KNOWLEDGE)
     dialogue.history = previous.copy()
@@ -82,14 +93,16 @@ def test_synthetic_ambiguous_continuations_keep_context_and_lead(previous, curre
         body = json.loads(request.content)
         calls.append(body)
         if is_decision(body):
-            raw = decision_response_data(intent="ambiguous")
-            raw["answers"]["primary_intent"]["confidence"] = 0.52
+            raw = decision_response_data(intent=intent)
+            raw["answers"]["primary_intent"]["confidence"] = 0.62
+            raw["answers"]["needs_clarification"]["noul"] = clarify
             return httpx.Response(200, json=raw)
         messages = body["messages"]
         instruction = messages[0]["content"]
         assert instruction.endswith(AMBIGUOUS_LEGACY_INSTRUCTION)
         for rule in (
             "Проверь, назван ли он в текущем сообщении",
+            "явно указанный новый предмет имеет приоритет",
             "если она однозначно определяет предмет, продолжай о нём",
             "используй только при однозначной связи с текущим запросом",
             "База знаний (knowledge) сама по себе не определяет предмет вопроса",
@@ -97,6 +110,12 @@ def test_synthetic_ambiguous_continuations_keep_context_and_lead(previous, curre
             "До выяснения предмета не сообщай цены и тарифы",
             "не начинай\nпродажную квалификацию",
             "Не придумывай цену, тариф или условия",
+            "Нехватка данных для точного расчёта не означает",
+            "Не добавляй альтернативные предположения",
+            "При разговоре о доставке не добавляй стоимость дивана",
+            "не переключай тему на доставку",
+            "Не повторяй уже известные характеристики",
+            "Для точного расчёта доставки направь к логистике",
             "без самостоятельного расчёта или подмены её\nстартовым бюджетом категории",
         ):
             assert rule in instruction
@@ -113,7 +132,8 @@ def test_synthetic_ambiguous_continuations_keep_context_and_lead(previous, curre
 
     result = asyncio.run(run())
     assert len(calls) == 2
-    assert result.routing.decision.intent == "ambiguous"
+    assert result.routing.decision.intent == intent
+    assert result.routing.decision.needs_clarification is (clarify >= 0.5)
     assert result.agent_id == "legacy_consultation"
     assert result.completion_received and result.steps[0].result.completion_received
     assert result.consultation.reply == result.text == reply
@@ -130,8 +150,10 @@ def test_synthetic_ambiguous_continuations_keep_context_and_lead(previous, curre
         assert "Уточните" in result.text and "диван" not in result.text
 
 
-@pytest.mark.parametrize("mode", ["production", "plain_agent", "product", "service", "ambiguous"])
-def test_only_test_workflow_ambiguous_gets_extension(mode):
+@pytest.mark.parametrize(
+    "mode", ["production", "plain_agent", "product", "service", "service_clarify", "ambiguous"]
+)
+def test_only_test_workflow_ambiguous_or_clarify_gets_context_extension(mode):
     settings = Settings(openrouter_api_key="synthetic-key")
     request = build_legacy_request(
         history=[{"direction": "incoming", "text": "А сколько это стоит?"}],
@@ -154,13 +176,17 @@ def test_only_test_workflow_ambiguous_gets_extension(mode):
         body = json.loads(http_request.content)
         calls.append(body)
         if is_decision(body):
-            raw = decision_response_data(intent=mode)
-            if mode == "service":
+            raw = decision_response_data(intent="service" if mode == "service_clarify" else mode)
+            if mode == "service_clarify":
                 raw["answers"]["needs_clarification"]["noul"] = 0.85
+            if mode == "service":
+                raw["answers"]["primary_intent"]["confidence"] = 0.79
             return httpx.Response(200, json=raw)
         assert body["messages"][1:] == expected_prompt[1:]
         expected_system = expected_prompt[0]["content"]
-        if mode == "ambiguous":
+        if mode not in ("production", "plain_agent"):
+            expected_system += "\n\n" + TEST_LEGACY_PAYMENT_INSTRUCTION
+        if mode in ("ambiguous", "service_clarify"):
             expected_system += "\n\n" + AMBIGUOUS_LEGACY_INSTRUCTION
         assert body["messages"][0]["content"] == expected_system
         return completion({"reply": "Уточните предмет вопроса.", "lead": {}})
@@ -177,6 +203,55 @@ def test_only_test_workflow_ambiguous_gets_extension(mode):
 
     asyncio.run(run())
     assert len(calls) == (1 if mode in ("production", "plain_agent") else 2)
+
+
+def test_delivery_followup_through_model_dialogue_and_text_factory():
+    """D09.2: both turns go through real decision/routing/composition with mocked wire data."""
+    settings = Settings(openrouter_api_key="synthetic-key")
+    dialogue = ModelDialogue(settings, knowledge=KNOWLEDGE)
+    first = "Сколько стоит доставка дивана в Минск?"
+    followup = "А сколько это стоит?"
+    replies = [
+        "Стоимость доставки в Минск нужно уточнить у логистики.",
+        "Точную стоимость доставки в Минск согласует логистика.",
+    ]
+    calls = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        if is_decision(body):
+            raw = decision_response_data(intent="service")
+            raw["answers"]["primary_intent"]["confidence"] = 0.62
+            raw["answers"]["needs_clarification"]["noul"] = 0.57
+            if body["state"]["message"] == followup:
+                assert body["state"]["history"] == [
+                    {"direction": "incoming", "text": first},
+                    {"direction": "outgoing", "text": replies[0]},
+                ]
+            return httpx.Response(200, json=raw)
+        messages = body["messages"]
+        assert messages[0]["content"].endswith(AMBIGUOUS_LEGACY_INSTRUCTION)
+        history = json.loads(messages[2]["content"])["history"]
+        index = 0 if len(history) == 1 else 1
+        assert history[-1]["text"] == (first if index == 0 else followup)
+        assert "не добавляй стоимость дивана" in messages[0]["content"]
+        return completion({"reply": replies[index], "lead": {}})
+
+    async def run():
+        async with OpenRouterClient(settings, transport=httpx.MockTransport(handler)) as client:
+            initial = await dialogue.reply_result(first, client)
+            result = await dialogue.reply_result(followup, client)
+        assert initial.text == replies[0] and result.text == replies[1]
+        assert result.agent_id == "legacy_consultation"
+        assert result.routing.decision.needs_clarification
+        assert result.routing.confidence == 0.62
+        assert "2500" not in result.text and "диван" not in result.text
+        assert "Уточните" not in result.text
+        assert len(dialogue.history) == 4
+
+    asyncio.run(run())
+    assert len(calls) == 4
 
 
 @pytest.mark.parametrize("failure", ["lead", "format", "validator", "provider"])

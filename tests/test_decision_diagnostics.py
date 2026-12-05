@@ -70,7 +70,9 @@ def run_workflow(raw, *, failure=None):
     "intent,confidence,clarify,multiple,ambiguous,reasons",
     [
         ("service", 0.99, 0.10, 0.05, 0.01, ("knowledge_support_eligible",)),
-        ("company_information", 0.99, 0.10, 0.05, 0.01, ("knowledge_support_eligible",)),
+        ("company_information", 1.0, 0.10, 0.05, 0.01, ("knowledge_support_eligible",)),
+        ("mixed", 0.99, 0.10, 0.10, 0.01, ("intent_requires_legacy",)),
+        ("ambiguous", 0.99, 0.10, 0.10, None, ("intent_requires_legacy",)),
         ("service", 0.99, 0.50, 0.10, 0.01, ("needs_clarification",)),
         ("service", 0.99, 0.10, 0.50, 0.01, ("multiple_intents",)),
         ("service", 0.99, 0.10, 0.10, 0.50, ("ambiguous_probability_high",)),

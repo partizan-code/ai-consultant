@@ -247,7 +247,10 @@ def questions():
     ).questions
 
 
-def test_wire_contract_endpoint_transport_auth_and_usage():
+@pytest.mark.parametrize(
+    "policy", [DEFAULT_DECISION_POLICY, "Сохранённая пользовательская инструкция"]
+)
+def test_wire_contract_endpoint_transport_auth_and_usage(policy):
     calls = []
 
     def handler(request):
@@ -263,6 +266,19 @@ def test_wire_contract_endpoint_transport_auth_and_usage():
             "needs_clarification": "noul",
             "multiple_intents": "noul",
         }
+        clarify = body["questions"]["needs_clarification"]["instructions"]
+        multiple = body["questions"]["multiple_intents"]["instructions"]
+        assert clarify.startswith(policy)
+        for rule in (
+            "надёжно определить предмет обращения и выбрать Workflow",
+            "разрешай отсылки по истории",
+            "Недостающие данные для выполнения понятной задачи или точного расчёта",
+            "если намерение и Workflow понятны, ответ отрицательный",
+        ):
+            assert rule in clarify
+        assert "Несколько взаимосвязанных вопросов внутри одной задачи" in multiple
+        assert "возможность и стоимость доставки" in multiple
+        assert "Подбор дивана и отдельный вопрос об адресе салона" in multiple
         return decision_completion()
 
     async def run():
@@ -270,7 +286,7 @@ def test_wire_contract_endpoint_transport_auth_and_usage():
             openrouter_api_key="synthetic-key", decision_model="obsolete/chat-model"
         )
         async with OpenRouterClient(settings, transport=httpx.MockTransport(handler)) as client:
-            result = await DecisionRouter(settings, client).decide(request_data())
+            result = await DecisionRouter(settings, client, policy).decide(request_data())
         assert result.completion_received and result.error_code is None
         assert result.response.provider == "TypeSafe"
         assert result.response.model == "typesafe/jev-1.13-test"
@@ -865,6 +881,24 @@ def test_settings_are_atomic_hot_reloaded_durable_and_old_sqlite_is_preserved(tm
                 assert (await client.get("/admin/settings")).json()[
                     "decision_api_model"
                 ] == "typesafe/jev-1.13"
+                assert (await client.get("/admin/settings")).json()[
+                    "decision_policy"
+                ] == DEFAULT_DECISION_POLICY
+                response = await client.post(
+                    "/admin/test-chat/reply",
+                    json={"text": "Где салон?", "state": empty_test_state()},
+                )
+                assert response.status_code == 200
+                assert calls[-3]["questions"]["primary_intent"]["instructions"].startswith(
+                    DEFAULT_DECISION_POLICY
+                )
+                with open_database(settings.database_path, timeout=1) as db:
+                    assert (
+                        db.execute(
+                            "SELECT value FROM settings WHERE key='decision_policy'"
+                        ).fetchone()
+                        is None
+                    )
                 for index in range(2):
                     payload = {
                         "decision_api_model": f"decision/model{index}",
