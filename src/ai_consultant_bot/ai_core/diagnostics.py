@@ -5,9 +5,9 @@ from dataclasses import asdict
 from math import fsum
 
 from ai_consultant_bot.ai_core.contracts import (
+    ConsultationOutput,
     DecisionResult,
     KnowledgeOutput,
-    LegacyConsultationOutput,
     OrchestrationResult,
     StepResult,
     SupportOutput,
@@ -164,10 +164,10 @@ def workflow_trace(result: OrchestrationResult, knowledge: Sequence[KnowledgeDoc
             for item in result.evidence
             if item.evidence_id in used_ids
         ],
-        # Legacy has no citations: supplied context must not be presented as used evidence.
+        # Consultations have no citations: supplied context is not used evidence.
         "context_sources": (
             list(dict.fromkeys(item.source for item in knowledge))
-            if isinstance(result.output, LegacyConsultationOutput)
+            if isinstance(result.output, ConsultationOutput)
             else []
         ),
     }

@@ -112,7 +112,8 @@ flowchart TD
 | `registry.py`, `runtime.py` | Явная регистрация, проверка всего плана до запуска, выполнение и проверка контрактов, безопасные ошибки |
 | `decision.py` | Минимальный очищенный state, один Decisions-вызов, пороги и allowlist, операционный Legacy fallback и безопасные внутренние ошибки |
 | `routing.py` | `LegacyAgentRouter`, allowlist Workflow и Python `TextWorkflowRouter` по типизированному решению |
-| `legacy.py` | Прежний промпт и парсер, адаптер `LegacyConsultationAgent`, фабрика production |
+| `legacy.py` | Общий механизм консультации с параметрами prompt/profile, прежние defaults Legacy, фабрика production |
+| `sales.py` | Самостоятельная Sales-инструкция и `SalesSpecialist`, автономный вызов без подключения к маршрутам |
 | `knowledge.py` | Интерфейс `KnowledgeRetriever`, локальный лексический backend и Knowledge Specialist |
 | `support.py` | Настраиваемая сервисная инструкция, один вызов существующего `complete()`, строгий разбор JSON |
 | `text_workflow.py` | Сборка Decision Layer, трёх специалистов и Router только для тестирования |
@@ -135,8 +136,9 @@ flowchart TD
 
 `AgentResult` больше не требует `Consultation`: поле `output` имеет тип Union:
 
-- `LegacyConsultationOutput(consultation)` сохраняет прежние `reply`, `Lead`
-  и `cleared_fields`.
+- `ConsultationOutput(consultation)` сохраняет прежние `reply`, `Lead`
+  и `cleared_fields` для Legacy и Sales. `LegacyConsultationOutput` остаётся
+  совместимым alias того же класса, включая конструктор и `isinstance`.
 - `KnowledgeOutput(evidence)` содержит кортеж `Evidence`: стабильный хеш-ID,
   относительный источник, исходный текст фрагмента и числовую релевантность.
 - `SupportOutput(reply, kind, evidence_ids)` содержит ответ, тип `answer`,
@@ -161,19 +163,49 @@ Composer использует текст конечного payload без пе�
 Validator проверяет статус и тип payload, порядок специалистов, непустой текст,
 лимит ответа, соответствие текста payload и ID доказательств данным Knowledge.
 `answer` без доказательств отклоняется; уточнение и сообщение о нехватке данных
-могут быть без ссылок. Сохраняются проверки Legacy `Lead`, длины полей и
-`cleared_fields`. **Наличие корректных evidence IDs само по себе не доказывает
+могут быть без ссылок. Консультация допускается только для одного шага
+`legacy_consultation` или `sales`; проверки `Lead`, длины полей и
+`cleared_fields` общие. **Наличие корректных evidence IDs само по себе не доказывает
 семантическую достоверность каждой фразы.** Семантического LLM Validator нет.
 
 `OrchestrationResult` содержит проверенный `output`, текст, ID Workflow,
 накопленные шаги, доказательства, идентификаторы операции и сессии, признак
 получения completion и необязательный `DecisionResult` (решение, признак completion,
-безопасный код ошибки, проверенные ответы Jev, model/provider/usage и confidence). `consultation` доступен только для Legacy. Непроверенный
+безопасный код ошибки, проверенные ответы Jev, model/provider/usage и confidence). `consultation` доступен для Legacy и Sales. Непроверенный
 текст не возвращается в тестовый чат. Ошибки сохраняют безопасные коды,
 HTTP-статус и `definitely_not_sent`; отмена распространяется наружу.
 Полученный completion учитывается и при последующей ошибке формата или Validator.
 Production сохраняет прежний однократный `record_api_call()`; тестовые запросы
 не создают записей статистики в клиентской БД.
+
+### Sales Specialist без маршрутизации
+
+`SalesSpecialist` в `sales.py` использует собственный `DEFAULT_SALES_SYSTEM_PROMPT`:
+квалифицирует потребность, работает с возражениями и стремится получить телефон
+для дальнейшей связи без давления. Вопросы выбираются по истории и `known_lead`,
+без обязательного порядка семи полей. Частичная заявка допустима; неизвестные
+данные, отказ и завершение разговора не требуют продолжения анкеты. При отказе
+от телефона инструкция запрещает повторять просьбу, пока отказ есть в доступной
+истории, и предлагает приглашение в салон с фактами только из knowledge.
+Подбор и характеристики конкретных моделей остаются за Legacy до отдельного
+Decision routing; Sales не выполняет передачу и не обещает действий.
+
+Sales переиспользует `LegacyConsultationAgent` с явными параметрами `system_prompt`
+и `normalization_profile="sales"`. Один вызов выполняет один Chat Completions запрос
+через `complete_with_usage()`, затем существующий `parse_consultation()` проверяет
+цитаты incoming и нормализует Sales Lead. История, пост, знания, `known_lead`,
+`dialogue_state`, лимиты, проверка телефона, безопасные ошибки и Usage общие.
+`build_prompt(system_prompt=SYSTEM_PROMPT)` сохраняет прежний prompt Legacy;
+расширения Legacy для оплаты и ambiguous в Sales не передаются.
+
+`validate_sales_prompt()` проверяет непустую строку до 12 000 символов и убирает
+пробелы по краям. Override доступен только параметром конструктора Python.
+Sales можно явно зарегистрировать под ID `sales` и выполнить в автономном
+одноступенчатом плане через Runtime → Composer → Validator. Этот план не добавлен
+в `WORKFLOWS`, Decision Layer, фабрики production или тестового чата.
+Настроек Sales в SQLite и панели нет. Отдельная приёмка реальной модели ещё нужна:
+MockTransport проверяет контекст, парсинг и контракты, но не соблюдение LLM
+диалоговой стратегии и смысловых границ инструкции.
 
 ### Диагностика выполнения
 
@@ -193,11 +225,11 @@ Main Orchestrator пишет события начала и результата
 `ModelDialogue.reply_result()` возвращает проверенный `OrchestrationResult`;
 прежний `reply()` сохраняет строковый интерфейс CLI. Защищённый
 `POST /admin/test-chat/reply` дополнительно возвращает `trace` только после Validator.
-Базовая проекция `ai_core/diagnostics.py` не менялась: содержит ID операции и
+Формат базовой проекции `ai_core/diagnostics.py` сохранён: содержит ID операции и
 Workflow, итоговый статус, порядок и статусы шагов, названия источников и evidence
 ID, указанные в `SupportOutput.evidence_ids`. Тексты и payload специалистов в
-проекцию не входят. Для Legacy отдельно перечисляются переданные документы:
-он не возвращает доказательств их использования.
+проекцию не входят. Для Legacy и Sales отдельно перечисляются переданные документы:
+они не возвращают доказательств их использования.
 
 Отдельный `ai_core/sandbox_diagnostics.py` добавляет типизированную проекцию
 `SandboxWorkflowDiagnostics` в `trace.knowledge_support`: `retrieval` содержит
@@ -596,11 +628,11 @@ Direct и комментарии одного обращения Umnico объе
 из другого канала. Новое значение и очистка одного поля одновременно недопустимы.
 Обновления применяются только после проверки актуальности задания, одной транзакцией.
 
-Для будущего Sales доступен явный вызов
+Sales Specialist использует явный вызов
 `parse_consultation(..., normalization_profile="sales", known_lead=lead)`.
 По умолчанию используется `"legacy"` с прежним поведением. Production и тестовый
-Workflow не включают Sales-профиль; Sales Specialist и новая маршрутизация пока
-не реализованы. `Lead`, `Consultation`, механизм `save_lead()` и SQLite schema общие.
+Workflow не включают Sales-профиль; подключение Sales к маршрутизации пока
+не реализовано. `Lead`, `Consultation`, механизм `save_lead()` и SQLite schema общие.
 
 После проверки структуры, операций и каждой цитаты по incoming парсер вызывает
 детерминированные функции `sales_normalization.py`. Неподтверждённая цитата по-прежнему

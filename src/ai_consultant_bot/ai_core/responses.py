@@ -7,8 +7,8 @@ from ai_consultant_bot.ai_core.contracts import (
     AgentResult,
     AgentStatus,
     ComposedResponse,
+    ConsultationOutput,
     KnowledgeOutput,
-    LegacyConsultationOutput,
     StepResult,
     SupportKind,
     SupportOutput,
@@ -68,7 +68,7 @@ class ResponseValidator:
         self._reply_max_chars = settings.consultation_reply_max_chars
         self._lead_field_max_chars = settings.lead_field_max_chars
 
-    def validate(self, response: ComposedResponse) -> LegacyConsultationOutput | SupportOutput:
+    def validate(self, response: ComposedResponse) -> ConsultationOutput | SupportOutput:
         if not isinstance(response, ComposedResponse) or not valid_result(
             AgentResult(
                 response.status,
@@ -110,9 +110,10 @@ class ResponseValidator:
             self._reject(response)
         output = response.output
         consultation = response.consultation
-        if isinstance(output, LegacyConsultationOutput):
+        if isinstance(output, ConsultationOutput):
             if (
-                tuple(step.agent_id for step in response.steps) != (LEGACY_CONSULTATION,)
+                tuple(step.agent_id for step in response.steps)
+                not in ((LEGACY_CONSULTATION,), ("sales",))
                 or consultation != output.consultation
                 or response.text != consultation.reply
                 or response.evidence

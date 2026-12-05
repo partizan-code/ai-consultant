@@ -160,6 +160,7 @@ def build_prompt(
     dialogue_state: dict[str, bool] | None = None,
     reply_max_chars: int = 450,
     lead_field_max_chars: int = 300,
+    system_prompt: str = SYSTEM_PROMPT,
     system_prompt_extension: str = "",
 ) -> list[ChatMessage]:
     payload = {
@@ -172,7 +173,7 @@ def build_prompt(
     return [
         {
             "role": "system",
-            "content": SYSTEM_PROMPT.replace("__REPLY_MAX_CHARS__", str(reply_max_chars)).replace(
+            "content": system_prompt.replace("__REPLY_MAX_CHARS__", str(reply_max_chars)).replace(
                 "__LEAD_FIELD_MAX_CHARS__", str(lead_field_max_chars)
             )
             + ("\n\n" + system_prompt_extension if system_prompt_extension else ""),

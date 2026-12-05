@@ -122,8 +122,12 @@ class AgentError:
 
 
 @dataclass(frozen=True)
-class LegacyConsultationOutput:
+class ConsultationOutput:
     consultation: Consultation
+
+
+# Runtime alias preserves constructors and isinstance checks for existing consumers.
+LegacyConsultationOutput = ConsultationOutput
 
 
 @dataclass(frozen=True)
@@ -165,7 +169,7 @@ class SupportOutput:
     evidence_ids: tuple[str, ...] = ()
 
 
-type AgentOutput = LegacyConsultationOutput | KnowledgeOutput | SupportOutput
+type AgentOutput = ConsultationOutput | KnowledgeOutput | SupportOutput
 
 
 @dataclass(frozen=True)
@@ -179,7 +183,7 @@ class AgentResult:
 
     @property
     def consultation(self) -> Consultation | None:
-        if isinstance(self.output, LegacyConsultationOutput):
+        if isinstance(self.output, ConsultationOutput):
             return self.output.consultation
         return None
 
@@ -225,7 +229,7 @@ class OrchestrationResult:
 
     request_id: str
     agent_id: str
-    output: LegacyConsultationOutput | SupportOutput
+    output: ConsultationOutput | SupportOutput
     completion_received: bool
     steps: tuple[StepResult, ...] = ()
     evidence: tuple[Evidence, ...] = ()
@@ -236,9 +240,7 @@ class OrchestrationResult:
 
     @property
     def consultation(self) -> Consultation | None:
-        return (
-            self.output.consultation if isinstance(self.output, LegacyConsultationOutput) else None
-        )
+        return self.output.consultation if isinstance(self.output, ConsultationOutput) else None
 
     @property
     def text(self) -> str:
@@ -319,7 +321,7 @@ def valid_consultation(consultation: object) -> bool:
 
 
 def valid_output(output: object) -> bool:
-    if isinstance(output, LegacyConsultationOutput):
+    if isinstance(output, ConsultationOutput):
         return valid_consultation(output.consultation)
     if isinstance(output, KnowledgeOutput):
         return (

@@ -1,6 +1,7 @@
 """Composition root and adapter for the unchanged consultation prompt and parser."""
 
 from collections.abc import Mapping, Sequence
+from typing import Literal
 from uuid import uuid4
 
 from ai_consultant_bot.ai_core.contracts import (
@@ -10,8 +11,8 @@ from ai_consultant_bot.ai_core.contracts import (
     AgentStatus,
     BusinessContext,
     ClientState,
+    ConsultationOutput,
     HistoryMessage,
-    LegacyConsultationOutput,
     PostField,
     RequestMetadata,
 )
@@ -22,7 +23,7 @@ from ai_consultant_bot.ai_core.routing import LEGACY_CONSULTATION, LegacyAgentRo
 from ai_consultant_bot.ai_core.runtime import AgentRuntime
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
-from ai_consultant_bot.consultation import build_prompt, parse_consultation
+from ai_consultant_bot.consultation import SYSTEM_PROMPT, build_prompt, parse_consultation
 from ai_consultant_bot.knowledge import KnowledgeDocument
 from ai_consultant_bot.openrouter import CompletionAPIError, OpenRouterClient
 from ai_consultant_bot.storage import Lead
@@ -64,11 +65,15 @@ class LegacyConsultationAgent:
         settings: Settings,
         client: OpenRouterClient,
         *,
+        system_prompt: str = SYSTEM_PROMPT,
+        normalization_profile: Literal["legacy", "sales"] = "legacy",
         system_prompt_extension: str = "",
         ambiguous_system_instruction: str = "",
     ) -> None:
         self._settings = settings
         self._client = client
+        self._system_prompt = system_prompt
+        self._normalization_profile = normalization_profile
         self._system_prompt_extension = system_prompt_extension
         self._ambiguous_system_instruction = ambiguous_system_instruction
 
@@ -89,6 +94,7 @@ class LegacyConsultationAgent:
                     },
                     reply_max_chars=self._settings.consultation_reply_max_chars,
                     lead_field_max_chars=self._settings.lead_field_max_chars,
+                    system_prompt=self._system_prompt,
                     system_prompt_extension="\n\n".join(
                         instruction
                         for instruction in (
@@ -109,7 +115,11 @@ class LegacyConsultationAgent:
             completion_received = True
             usage = completion.usage
             consultation = parse_consultation(
-                completion.text, history, self._settings, known_lead=request.state.lead
+                completion.text,
+                history,
+                self._settings,
+                known_lead=request.state.lead,
+                normalization_profile=self._normalization_profile,
             )
         except APIError as error:
             if isinstance(error, CompletionAPIError):
@@ -124,7 +134,7 @@ class LegacyConsultationAgent:
             )
         return AgentResult(
             AgentStatus.SUCCESS,
-            output=LegacyConsultationOutput(consultation),
+            output=ConsultationOutput(consultation),
             completion_received=True,
             usage=usage,
         )
