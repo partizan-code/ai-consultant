@@ -46,7 +46,14 @@ from ai_consultant_bot.knowledge import KnowledgeDocument
 from ai_consultant_bot.model_sandbox import ModelDialogue
 from ai_consultant_bot.openrouter import OpenRouterClient
 from ai_consultant_bot.storage import Lead
-from tests.decision_fixtures import decision_completion, decision_data, is_decision
+from tests.decision_fixtures import (
+    decision_completion,
+    decision_data,
+    decision_response_data,
+    is_decision,
+    is_query_planner,
+    planner_completion,
+)
 
 DOCUMENTS = (
     KnowledgeDocument("company.md", "## О компании\nКомпания основана в 2004 году.\n"),
@@ -178,10 +185,10 @@ def test_search_uses_planned_lexical_terms(query, expected):
 )
 def test_explicit_service_routes_to_knowledge_support(text):
     client = AsyncMock(spec=OpenRouterClient)
-    client.complete.return_value = json.dumps(decision_data())
+    client.decisions.return_value = decision_response_data()
     result = asyncio.run(DecisionRouter(Settings(), client).decide(request_data(text)))
     assert TextWorkflowRouter().route(result.decision) == SUPPORT_PLAN
-    assert json.loads(client.complete.call_args.args[0][1]["content"])["message"] == text
+    assert client.decisions.call_args.args[0].state["message"] == text
 
 
 @pytest.mark.parametrize(
@@ -205,10 +212,10 @@ def test_explicit_service_routes_to_knowledge_support(text):
 )
 def test_ambiguous_sales_and_mixed_intents_keep_legacy(text):
     client = AsyncMock(spec=OpenRouterClient)
-    client.complete.return_value = json.dumps(decision_data(workflow=LEGACY_CONSULTATION))
+    client.decisions.return_value = decision_response_data(workflow=LEGACY_CONSULTATION)
     result = asyncio.run(DecisionRouter(Settings(), client).decide(request_data(text)))
     assert TextWorkflowRouter().route(result.decision) == LEGACY_PLAN
-    assert json.loads(client.complete.call_args.args[0][1]["content"])["message"] == text
+    assert client.decisions.call_args.args[0].state["message"] == text
 
 
 @pytest.mark.parametrize(
@@ -282,6 +289,8 @@ def test_text_workflow_passes_bounded_evidence_and_selected_model_once():
     calls = []
 
     def handler(request):
+        if is_query_planner(json.loads(request.content)):
+            return planner_completion()
         body = json.loads(request.content)
         calls.append(body)
         if is_decision(body):
@@ -381,8 +390,9 @@ def test_failed_knowledge_stops_before_support_and_preserves_safe_error():
 @pytest.mark.parametrize("kind", ["clarification", "insufficient_information"])
 def test_empty_knowledge_does_not_stop_workflow(kind):
     client = AsyncMock(spec=OpenRouterClient)
+    client.decisions.return_value = decision_response_data()
     client.complete.side_effect = [
-        json.dumps(decision_data()),
+        json.dumps({"knowledge_queries": ["доставка"]}),
         support_json(kind=kind, reply="Не хватает данных."),
     ]
     request = replace(request_data(), business=replace(request_data().business, knowledge=()))
@@ -396,14 +406,15 @@ def test_empty_knowledge_does_not_stop_workflow(kind):
 @pytest.mark.parametrize("failure", ["format", "provider", "unknown_evidence"])
 def test_support_errors_reject_reply_and_account_for_completion(failure):
     client = AsyncMock(spec=OpenRouterClient)
+    client.decisions.return_value = decision_response_data()
     if failure == "provider":
         client.complete.side_effect = [
-            json.dumps(decision_data()),
+            json.dumps({"knowledge_queries": ["доставка"]}),
             APIError("openrouter", "http_error", 429, definitely_not_sent=True),
         ]
     else:
         client.complete.side_effect = [
-            json.dumps(decision_data()),
+            json.dumps({"knowledge_queries": ["доставка"]}),
             "bad-json" if failure == "format" else support_json(["unknown"]),
         ]
     with pytest.raises(APIError) as captured:
@@ -417,6 +428,7 @@ def test_support_errors_reject_reply_and_account_for_completion(failure):
 
 def test_support_requires_previous_knowledge_without_calling_model():
     client = AsyncMock(spec=OpenRouterClient)
+    client.decisions.return_value = decision_response_data()
     result = asyncio.run(SupportSpecialist(Settings(), client).execute(request_data()))
     assert result.status is AgentStatus.FAILED
     assert result.error.code == "missing_knowledge_result"
@@ -457,9 +469,11 @@ def test_final_validator_rejects_tampered_support_response(mutation):
 
 def test_production_factory_keeps_service_questions_on_legacy():
     client = AsyncMock(spec=OpenRouterClient)
+    client.decisions.return_value = decision_response_data()
     client.complete.return_value = '{"reply":"Legacy ответ", "lead":{}}'
     result = asyncio.run(create_orchestrator(Settings(), client).run(request_data()))
     assert result.agent_id == LEGACY_CONSULTATION
+    client.decisions.assert_not_awaited()
     assert result.consultation.reply == "Legacy ответ"
     assert len(client.complete.call_args.args[0]) == 3
 
@@ -494,8 +508,9 @@ def test_model_dialogue_support_preserves_lead_and_session_and_resets_cleanly(tm
     dialogue.lead = Lead(city="Минск", phone="synthetic-phone")
     before = dialogue.state()
     client = AsyncMock(spec=OpenRouterClient)
+    client.decisions.return_value = decision_response_data()
     client.complete.side_effect = [
-        json.dumps(decision_data()),
+        json.dumps({"knowledge_queries": ["доставка"]}),
         support_json(kind="clarification", reply="Уточните место доставки?"),
     ]
     asyncio.run(dialogue.reply("Какие условия доставки?", client))
@@ -518,9 +533,12 @@ def test_reset_during_generation_discards_late_result(tmp_path):
         started, release = asyncio.Event(), asyncio.Event()
 
         class Client:
+            async def decisions(self, request):
+                return decision_response_data()
+
             async def complete(self, messages, *, model, max_tokens=None):
-                if max_tokens is not None:
-                    return json.dumps(decision_data())
+                if "knowledge_queries" in messages[0]["content"]:
+                    return json.dumps({"knowledge_queries": ["гарантия"]})
                 started.set()
                 await release.wait()
                 return support_json(kind="insufficient_information", reply="Нет данных.")

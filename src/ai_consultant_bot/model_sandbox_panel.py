@@ -41,6 +41,19 @@ def show_agent_work(trace: dict | None) -> None:
         st.text("ID запроса: " + trace["request_id"])
         st.text("Маршрут: " + trace["workflow_id"])
         st.text("Итог: " + AGENT_STATUS_LABELS.get(trace["status"], trace["status"]))
+        decision = trace.get("decision")
+        if decision:
+            for key, label in (
+                ("model", "Decision Model"),
+                ("provider", "Provider"),
+                ("confidence", "Confidence"),
+                ("intent", "Intent"),
+                ("workflow", "Workflow"),
+                ("cost", "Стоимость OpenRouter (credits)"),
+                ("input_tokens", "Входные токены"),
+            ):
+                if decision.get(key) is not None:
+                    st.text(f"{label}: {decision[key]}")
         for index, step in enumerate(trace["steps"], start=1):
             label = AGENT_STAGE_LABELS.get(step["stage"], step["stage"])
             status = AGENT_STATUS_LABELS.get(step["status"], step["status"])
@@ -138,8 +151,7 @@ def show_test_chat(
                     panel_request_timeout=max(
                         settings.panel_request_timeout,
                         settings.decision_timeout
-                        + settings.openrouter_read_timeout
-                        + settings.connect_timeout
+                        + 2 * (settings.openrouter_read_timeout + settings.connect_timeout)
                         + 5,
                     ),
                 )

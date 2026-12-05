@@ -169,6 +169,10 @@ def set_setting(connection: sqlite3.Connection, key: str, value: str) -> None:
     if key not in {
         "model",
         "decision_model",
+        "decision_api_model",
+        "decision_min_confidence",
+        "decision_policy",
+        "knowledge_query_planner_prompt",
         "support_model",
         "decision_max_tokens",
         "decision_system_prompt",

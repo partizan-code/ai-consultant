@@ -22,16 +22,14 @@ Production и staging развёрнуты на VPS, рабочий канал �
 сессии, без постоянного архива тестов и обратной связи. Umnico выделен в независимый коннектор с сохраняемыми настройками и отключением;
 его текущая версия проверена только автономно. Базовый AI Core с Main Orchestrator
 реализован локально для всех путей консультаций. Knowledge и Support с последовательным
-Workflow и LLM Decision Layer доступны в административном тестовом чате и CLI.
-Decision учитывает историю и планирует до трёх запросов, Python выполняет локальный
-поиск без словарей бизнес-намерений. Модели Decision и Support, их промпты и лимит
-Decision сохраняются в «Настройках» без миграции; production-очередь и подсказки
-остаются на Legacy. Sales, Product, Vision, Telegram, Bitrix24 Open Lines и CRM ещё предстоят.
-
-Реализованные компоненты описаны в [архитектуре](ARCHITECTURE.md), текущий интерфейс —
-в [руководстве панели](ADMIN_PANEL.md), результаты приёмки — в
-[сводке готовности](IMPLEMENTATION_PROGRESS.md). Эти документы описывают первую
-версию; новая последовательность развития и целевые расширения определены здесь.
+Workflow и Jev Decision Layer доступны только в административном тестовом чате и CLI.
+Jev через Decisions API возвращает Choice/Noul, Python проверяет пороги и allowlist.
+Query Planner внутри Knowledge готовит до трёх запросов; Python выполняет локальный
+лексический поиск. Модель Decisions API, confidence, policy, промпты Planner/Support
+сохраняются в «Настройках» без миграции. Production-очередь и подсказки остаются на
+Legacy и не обращаются к Decisions API. Минимизация данных и разделение ожидаемых
+ошибок и внутренних сбоев сохранены. Проверки реализации и ограничения описаны в
+[сводке](IMPLEMENTATION_PROGRESS.md) и [архитектуре](ARCHITECTURE.md).
 
 ## Основной принцип продукта
 
@@ -148,12 +146,14 @@ P2 — CRM и дальнейшие интеграции, P3 — отложенн
   строгим `RoutingDecision`, allowlist двух Workflow, лимитами и Legacy fallback.
   Удалить словари бизнес-тем из retrieval; выделить `KnowledgeRetriever` и объединение
   выдачи по запросам модели. Сохранить Composer, Validator и production Legacy.
-- [x] Добавить независимые модели Decision/Support с fallback на `model`, оба промпта
-  и лимит Decision в существующие настройки панели; CLI поддерживает role overrides.
+- [x] Выделить `decision_api_model` для Jev через OpenRouter Decisions API, добавить
+  confidence/policy и отдельный Query Planner на Support Model. Старые ключи SQLite сохранены.
+  Web и CLI используют новые профили, production остаётся Legacy.
 
 Предстоящая работа:
 
-- [ ] Провести ручную приёмку Decision и Support на выбранных моделях: переформулировки,
+- [ ] Уточнить confidence 0.80 и Noul 0.5 на размеченных диалогах LEX'S; провести
+  ручную приёмку Jev, Planner и Support на выбранных моделях: переформулировки,
   контекстные продолжения, смешанные вопросы, JSON, недостаточность знаний,
   prompt injection, задержка и стоимость. MockTransport проверяет обработку решений,
   но не качество реальной LLM-классификации. Новые production-маршруты не включать.

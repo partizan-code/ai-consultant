@@ -139,16 +139,17 @@ def create_app(
             or not set(payload)
             <= {
                 "model",
-                "decision_model",
+                "decision_api_model",
                 "support_model",
-                "decision_max_tokens",
-                "decision_system_prompt",
+                "decision_min_confidence",
+                "decision_policy",
+                "knowledge_query_planner_prompt",
                 "support_system_prompt",
             }
             or any(
                 (
-                    type(value) is not int
-                    if key == "decision_max_tokens"
+                    type(value) not in (int, float)
+                    if key == "decision_min_confidence"
                     else not isinstance(value, str)
                 )
                 for key, value in payload.items()
@@ -215,15 +216,16 @@ def create_app(
         test_settings = replace(
             test_settings,
             default_model=selected["model"],
-            decision_model=selected["decision_model"],
+            decision_api_model=selected["decision_api_model"],
             support_model=selected["support_model"],
-            decision_max_tokens=selected["decision_max_tokens"],
+            decision_min_confidence=selected["decision_min_confidence"],
         )
         dialogue = ModelDialogue(
             test_settings,
             knowledge=request.app.state.knowledge.documents,
             support_system_prompt=selected["support_system_prompt"],
-            decision_system_prompt=selected["decision_system_prompt"],
+            decision_policy=selected["decision_policy"],
+            knowledge_query_planner_prompt=selected["knowledge_query_planner_prompt"],
         )
         try:
             dialogue.restore(payload["state"])

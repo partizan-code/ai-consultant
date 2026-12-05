@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from dataclasses import asdict
 from typing import Any
 
 from ai_consultant_bot.ai_core.decision import (
-    DEFAULT_DECISION_SYSTEM_PROMPT,
-    validate_decision_prompt,
+    DEFAULT_DECISION_POLICY,
+    validate_decision_policy,
+)
+from ai_consultant_bot.ai_core.query_planner import (
+    DEFAULT_KNOWLEDGE_QUERY_PLANNER_PROMPT,
+    validate_query_planner_prompt,
 )
 from ai_consultant_bot.ai_core.support import DEFAULT_SUPPORT_SYSTEM_PROMPT, validate_support_prompt
 from ai_consultant_bot.config import Settings
@@ -34,13 +39,20 @@ def read_settings(settings: Settings) -> dict[str, Any]:
         connection.execute("BEGIN")
         return {
             "model": get_setting(connection, "model"),
-            "decision_model": read_optional_setting(connection, "decision_model", ""),
-            "support_model": read_optional_setting(connection, "support_model", ""),
-            "decision_max_tokens": int(
-                read_optional_setting(connection, "decision_max_tokens", "256")
+            "decision_api_model": read_optional_setting(
+                connection, "decision_api_model", settings.decision_api_model
             ),
-            "decision_system_prompt": read_optional_setting(
-                connection, "decision_system_prompt", DEFAULT_DECISION_SYSTEM_PROMPT
+            "decision_min_confidence": float(
+                read_optional_setting(
+                    connection, "decision_min_confidence", str(settings.decision_min_confidence)
+                )
+            ),
+            "support_model": read_optional_setting(connection, "support_model", ""),
+            "decision_policy": read_optional_setting(
+                connection, "decision_policy", DEFAULT_DECISION_POLICY
+            ),
+            "knowledge_query_planner_prompt": read_optional_setting(
+                connection, "knowledge_query_planner_prompt", DEFAULT_KNOWLEDGE_QUERY_PLANNER_PROMPT
             ),
             "support_system_prompt": read_support_prompt(connection),
         }
@@ -64,15 +76,16 @@ def update_settings(
     settings: Settings,
     model: str | None = None,
     support_system_prompt: str | None = None,
-    decision_model: str | None = None,
+    decision_api_model: str | None = None,
+    decision_min_confidence: float | None = None,
     support_model: str | None = None,
-    decision_system_prompt: str | None = None,
-    decision_max_tokens: int | None = None,
+    decision_policy: str | None = None,
+    knowledge_query_planner_prompt: str | None = None,
 ) -> dict[str, Any]:
     values = {}
     for key, value in (
         ("model", model),
-        ("decision_model", decision_model),
+        ("decision_api_model", decision_api_model),
         ("support_model", support_model),
     ):
         if value is not None:
@@ -80,7 +93,7 @@ def update_settings(
                 raise ValueError("Invalid model identifier")
             value = value.strip()
             if (
-                (not value and key == "model")
+                (not value and key in {"model", "decision_api_model"})
                 or len(value) > settings.model_max_chars
                 or any(c.isspace() for c in value)
             ):
@@ -88,12 +101,20 @@ def update_settings(
             values[key] = value
     if support_system_prompt is not None:
         values["support_system_prompt"] = validate_support_prompt(support_system_prompt)
-    if decision_system_prompt is not None:
-        values["decision_system_prompt"] = validate_decision_prompt(decision_system_prompt)
-    if decision_max_tokens is not None:
-        if type(decision_max_tokens) is not int or not 16 <= decision_max_tokens <= 2048:
-            raise ValueError("Invalid decision token limit")
-        values["decision_max_tokens"] = decision_max_tokens
+    if decision_policy is not None:
+        values["decision_policy"] = validate_decision_policy(decision_policy)
+    if knowledge_query_planner_prompt is not None:
+        values["knowledge_query_planner_prompt"] = validate_query_planner_prompt(
+            knowledge_query_planner_prompt
+        )
+    if decision_min_confidence is not None:
+        if (
+            type(decision_min_confidence) not in (int, float)
+            or not math.isfinite(decision_min_confidence)
+            or not 0 <= decision_min_confidence <= 1
+        ):
+            raise ValueError("Invalid decision confidence threshold")
+        values["decision_min_confidence"] = float(decision_min_confidence)
     if not values:
         raise ValueError("Settings are required")
     with open_database(settings.database_path, timeout=settings.database_timeout) as connection:

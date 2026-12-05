@@ -13,7 +13,12 @@ from ai_consultant_bot.config import Settings, load_settings
 from ai_consultant_bot.model_sandbox_panel import empty_test_state
 from ai_consultant_bot.storage import open_database
 from ai_consultant_bot.web import create_app
-from tests.decision_fixtures import decision_completion, is_decision
+from tests.decision_fixtures import (
+    decision_completion,
+    is_decision,
+    is_query_planner,
+    planner_completion,
+)
 
 
 def sandbox_settings(tmp_path, **kwargs) -> Settings:
@@ -59,6 +64,8 @@ def test_production_test_chat_uses_selected_model_and_loaded_knowledge_without_c
     prompts = []
 
     def handler(request):
+        if is_query_planner(json.loads(request.content)):
+            return planner_completion()
         if is_decision(json.loads(request.content)):
             return decision_completion(workflow="legacy_consultation")
         assert request.url.host == "openrouter.ai", "Test chat must never call Umnico"
@@ -132,6 +139,8 @@ def test_staging_test_chat_requires_explicit_file_and_never_enables_umnico(
     requests = []
 
     def handler(request):
+        if is_query_planner(json.loads(request.content)):
+            return planner_completion()
         if is_decision(json.loads(request.content)):
             return decision_completion(workflow="legacy_consultation")
         assert enabled
@@ -175,6 +184,8 @@ def test_admin_test_chat_rejects_unvalidated_composition(tmp_path, monkeypatch) 
     calls = []
 
     def handler(request):
+        if is_query_planner(json.loads(request.content)):
+            return planner_completion()
         if is_decision(json.loads(request.content)):
             return decision_completion(workflow="legacy_consultation")
         assert request.url.host == "openrouter.ai"
@@ -272,6 +283,8 @@ def test_test_chat_trace_is_request_local_and_does_not_expose_payloads(tmp_path,
     selected_sources = []
 
     def handler(request):
+        if is_query_planner(json.loads(request.content)):
+            return planner_completion()
         if is_decision(json.loads(request.content)):
             return decision_completion(
                 workflow="legacy_consultation" if kind == "legacy" else "knowledge_support",
@@ -415,6 +428,8 @@ def test_failed_test_chat_logs_request_and_stages_without_unvalidated_text(
         )
 
     def handler(request):
+        if is_query_planner(json.loads(request.content)):
+            return planner_completion()
         if is_decision(json.loads(request.content)):
             return decision_completion(workflow="legacy_consultation")
         if failure == "provider":

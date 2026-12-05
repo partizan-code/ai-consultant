@@ -17,7 +17,7 @@ SUPPORT_PLAN = WorkflowPlan("knowledge_support", (WorkflowStep(KNOWLEDGE), Workf
 WORKFLOWS = {plan.workflow_id: plan for plan in (LEGACY_PLAN, SUPPORT_PLAN)}
 MAX_KNOWLEDGE_QUERIES = 3
 MAX_QUERY_CHARS = 200
-INTENTS = frozenset(("information", "service", "sales", "product", "mixed", "ambiguous"))
+INTENTS = frozenset(("company_information", "service", "sales", "product", "mixed", "ambiguous"))
 REASON_CODES = frozenset(
     (
         "information_question",
@@ -52,7 +52,10 @@ def valid_decision(decision: object) -> bool:
         and len(set(decision.knowledge_queries)) == len(decision.knowledge_queries)
         and (
             decision.workflow_id != SUPPORT_PLAN.workflow_id
-            or (decision.intent in ("information", "service") and bool(decision.knowledge_queries))
+            or (
+                decision.intent in ("company_information", "service")
+                and not decision.needs_clarification
+            )
         )
     )
 

@@ -56,7 +56,8 @@ mise run setup
    OPENROUTER_API_KEY=<ваш ключ OpenRouter>
    OPENROUTER_PROXY_URL=
    MODEL_TEST_MODEL=openai/gpt-6.1-sol
-   MODEL_TEST_DECISION_MODEL=
+   MODEL_TEST_DECISION_API_MODEL=typesafe/jev-1.13
+   MODEL_TEST_DECISION_MIN_CONFIDENCE=0.80
    MODEL_TEST_SUPPORT_MODEL=
    KNOWLEDGE_BASE_PATH=knowledge_base
    ```
@@ -109,8 +110,10 @@ mise run model-test -- --message "Здравствуйте, нужен дива�
 
 Команда читает только `.env.model-test`, игнорирует переменные процесса с ключами
 и не загружает обычный `.env`. Для CLI основная модель задаётся в `MODEL_TEST_MODEL`;
-необязательные `MODEL_TEST_DECISION_MODEL` и `MODEL_TEST_SUPPORT_MODEL` задают модели
-ролей, пустые значения используют основную. Панель использует модели и промпты
+необязательные `MODEL_TEST_DECISION_API_MODEL` (default `typesafe/jev-1.13`),
+`MODEL_TEST_DECISION_MIN_CONFIDENCE` (default 0.80) и `MODEL_TEST_SUPPORT_MODEL` задают профили
+ролей. Пустой Support Model использует основную модель; Decision использует
+собственный default, старый `MODEL_TEST_DECISION_MODEL` игнорируется. Панель использует модели и промпты
 из настроек backend; из staging-файла она читает только ключ и прокси.
 `--model <id>` переопределяет основную модель CLI,
 `--env-file <path>` выбирает другой явный файл. Новые зависимости не нужны.
@@ -217,7 +220,8 @@ Backend запускается без доступа к Umnico. Для адми�
 При неудачном обновлении сохраняется предыдущий успешно загруженный набор материалов.
 
 Legacy получает непустые файлы целиком, без нарезки и поиска; CSV сохраняет заголовки.
-В тестовом Workflow Decision получает историю и планирует поисковые запросы,
+В тестовом Workflow Jev классифицирует обращение через Decisions API,
+Query Planner внутри Knowledge готовит поисковые запросы через Chat Completions,
 Knowledge выполняет локальный лексический поиск, Support получает только найденные
 фрагменты. Лимиты и ограничения — в [архитектуре](ARCHITECTURE.md#knowledge-и-support). Файлы
 читаются при запуске backend и по кнопке обновления; изменения на диске применяются

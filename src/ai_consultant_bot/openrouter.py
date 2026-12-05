@@ -8,6 +8,7 @@ import httpx
 
 from ai_consultant_bot.api_http import APIError, create_http_client, request_json
 from ai_consultant_bot.config import Settings
+from ai_consultant_bot.decisions import DecisionsAPIError, DecisionsRequest
 
 
 class ChatMessage(TypedDict):
@@ -37,6 +38,28 @@ class OpenRouterClient:
 
     async def aclose(self) -> None:
         await self._http.aclose()
+
+    async def decisions(self, request: DecisionsRequest) -> object:
+        """Use the same transport, proxy and timeouts, outside the /api/v1 prefix."""
+        key = self._settings.openrouter_api_key
+        if not key or any(char.isspace() for char in key):
+            raise APIError("openrouter", "missing_or_invalid_api_key")
+        try:
+            return await request_json(
+                self._http,
+                "openrouter",
+                "POST",
+                self._decisions_url(),
+                headers={"Authorization": f"Bearer {key}"},
+                body=request.payload(),
+            )
+        except APIError as error:
+            if error.code == "invalid_json":
+                raise DecisionsAPIError(completion_received=True) from None
+            raise
+
+    def _decisions_url(self) -> str:
+        return str(self._http.base_url.copy_with(path="/api/alpha/decisions"))
 
     async def complete(
         self,

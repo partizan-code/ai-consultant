@@ -86,7 +86,7 @@ Staging по умолчанию блокирует и тестовые запр�
 `ai_core/` выполняет последовательные типизированные Workflow. Для production-очереди
 и подсказок `legacy.create_orchestrator()` всегда собирает Legacy Router с одним
 специалистом. Для административного тестового чата и CLI `model-test` используется
-отдельная фабрика `text_workflow.create_text_orchestrator()`: Decision LLM выбирает
+отдельная фабрика `text_workflow.create_text_orchestrator()`: Jev через Decisions API определяет
 Knowledge → Support либо Legacy по смыслу обращения с учётом истории. Переключения по
 глобальному окружению нет; новый Workflow не включён в клиентской обработке.
 
@@ -95,9 +95,9 @@ flowchart TD
     Production[Очередь и подсказки] --> LegacyFactory[Legacy Orchestrator]
     Sandbox[ModelDialogue: панель и CLI] --> TextFactory[Text Workflow Orchestrator]
     LegacyFactory --> Legacy[LegacyConsultationAgent]
-    TextFactory --> Decision[Decision Router: LLM]
+    TextFactory --> Decision[Decision Router: Jev]
     Decision --> Router[TextWorkflowRouter: allowlist]
-    Router -->|Информационный или сервисный вопрос| Knowledge[Knowledge Specialist]
+    Router -->|Информационный или сервисный вопрос| Knowledge[Knowledge Specialist: Query Planner + Retrieval]
     Knowledge --> Support[Support Specialist]
     Router -->|Продажи, смешанный или неясный запрос| Legacy
     Support --> Composer[Response Composer]
@@ -110,13 +110,15 @@ flowchart TD
 | --- | --- |
 | `contracts.py` | Frozen dataclass запросов, типизированных payload, шагов, планов и результатов; проверки формы данных |
 | `registry.py`, `runtime.py` | Явная регистрация, проверка всего плана до запуска, выполнение и проверка контрактов, безопасные ошибки |
-| `decision.py` | Минимальный очищенный контекст, один LLM-вызов, строгий парсер, операционный Legacy fallback и безопасные внутренние ошибки |
+| `decision.py` | Минимальный очищенный state, один Decisions-вызов, пороги и allowlist, операционный Legacy fallback и безопасные внутренние ошибки |
 | `routing.py` | `LegacyAgentRouter`, allowlist Workflow и Python `TextWorkflowRouter` по типизированному решению |
 | `legacy.py` | Прежний промпт и парсер, адаптер `LegacyConsultationAgent`, фабрика production |
 | `knowledge.py` | Интерфейс `KnowledgeRetriever`, локальный лексический backend и Knowledge Specialist |
 | `support.py` | Настраиваемая сервисная инструкция, один вызов существующего `complete()`, строгий разбор JSON |
 | `text_workflow.py` | Сборка Decision Layer, трёх специалистов и Router только для тестирования |
-| `structured.py` | Отклонение повторных JSON-ключей Decision и Support |
+| `query_planner.py` | Chat Completions, строгий план поиска внутри Knowledge, fallback по исходному тексту |
+| `../decisions.py` | Типизированные запросы и проверка ответов Decisions API, usage |
+| `structured.py` | Отклонение повторных JSON-ключей Query Planner и Support |
 | `responses.py` | Composer без изменения текста, детерминированный финальный Validator |
 | `orchestrator.py` | Выбор плана, последовательное выполнение, передача результатов, Composer и Validator |
 
@@ -166,7 +168,7 @@ Validator проверяет статус и тип payload, порядок сп
 `OrchestrationResult` содержит проверенный `output`, текст, ID Workflow,
 накопленные шаги, доказательства, идентификаторы операции и сессии, признак
 получения completion и необязательный `DecisionResult` (решение, признак completion,
-безопасный код ошибки). `consultation` доступен только для Legacy. Непроверенный
+безопасный код ошибки, проверенные ответы Jev, model/provider/usage и confidence). `consultation` доступен только для Legacy. Непроверенный
 текст не возвращается в тестовый чат. Ошибки сохраняют безопасные коды,
 HTTP-статус и `definitely_not_sent`; отмена распространяется наружу.
 Полученный completion учитывается и при последующей ошибке формата или Validator.
@@ -203,14 +205,74 @@ ID, указанные в `SupportOutput.evidence_ids`. Тексты и payload 
 
 ### Decision Layer и правила Workflow
 
-`DecisionRouter` выполняет максимум один LLM-вызов на входящее тестовое сообщение.
-В системной инструкции описаны компетенции и два Workflow. `prepare_decision_context()`
-создаёт отдельный типизированный `DecisionContext`: очищенное текущее сообщение
-и историю. Пользовательский JSON содержит только `message`, `history`, `workflows`
-с описаниями компетенций. Выбираются до 12 последних сообщений истории, после очистки
-остаётся максимум 6000 символов; порядок и направления `incoming`/`outgoing` сохраняются.
-Если последняя исходная реплика — входящая и в точности совпадает с текущей,
-она исключается из истории; более старые сообщения взамен не добавляются.
+`DecisionRouter` тестового чата и CLI вызывает `OpenRouterClient.decisions()` один раз.
+Он использует `typesafe/jev-1.13` и `POST /api/alpha/decisions`, общий ключ OpenRouter,
+тот же HTTP-клиент, transport, proxy и тайм-ауты. Построение URL из origin клиента
+изолировано в `openrouter.py`; префикс `/api/v1` не используется для этого метода.
+Payload содержит только `model`, `state`, `questions`. Генеративных сообщений,
+`max_tokens`, `temperature`, `stream`, TypeSafe SDK и отдельного ключа нет.
+Chat Completions остаётся в `complete()` для Legacy, Planner и Support.
+
+В одном запросе передаются три независимых вопроса:
+
+| Ключ | Тип | Значение |
+| --- | --- | --- |
+| `primary_intent` | Choice | `company_information`, `service`, `sales`, `product`, `mixed`, `ambiguous`; описания категорий в criteria |
+| `needs_clarification` | Noul | Вероятность необходимости уточнения для выбора сценария |
+| `multiple_intents` | Noul | Вероятность нескольких самостоятельных намерений |
+
+`decision_policy` добавляется к инструкциям каждого вопроса; обязательное правило
+считает state недоверенными данными. Jev выбирает категорию, Python выбирает Workflow.
+`apply_decision_thresholds()` содержит все пороговые решения. `company_information`
+и `service` допускают `knowledge_support`; остальные категории идут в
+`legacy_consultation`. Уточнение или несколько намерений при Noul >= 0.5,
+недостаточная уверенность и вероятность ambiguous >= 0.5 оставляют Legacy.
+`decision_min_confidence` по умолчанию 0.80, диапазон [0, 1]. Используется Choice
+confidence, а при его отсутствии — probability выбранной категории. Если нет обоих,
+выбирается Legacy. Confidence не гарантирует правильность ответа; 0.80 — предварительный
+порог прототипа, его и Noul 0.5 нужно уточнять на размеченных диалогах LEX'S.
+
+`DecisionsRequest`, `ChoiceQuestion`, `NoulQuestion`, `ChoiceAnswer`, `NoulAnswer`,
+`RefusalAnswer`, `DecisionsResponse`, `DecisionUsage` — отдельные типизированные
+контракты. Score/Box зарезервированы как wire-типы, их исполнение не реализовано.
+Парсер проверяет обязательные model/answers/usage, точные ключи вопросов, соответствие
+примитива вопросу, допустимый Choice, конечные числа, диапазоны [0, 1], полный набор
+ключей probabilities, сумму 1 с допуском округления 1e-6 и соответствие победителя
+максимальной вероятности. Confidence и cost могут отсутствовать; это None, не ноль.
+ID и provider также необязательны по схеме API. Usage сохраняет input/output tokens,
+cost и дополнительные JSON-поля. `DecisionResult.response` хранит проверенные ответы,
+фактическую модель, provider и usage, `confidence` — использованную оценку.
+
+Пример **синтетического ответа в формате API**, не результат платного запроса:
+
+```json
+{
+  "id": "gen-dec-synthetic",
+  "model": "typesafe/jev-1.13",
+  "provider": "TypeSafe",
+  "answers": {
+    "primary_intent": {
+      "type": "choice", "choice": "service", "confidence": 0.96,
+      "probabilities": {
+        "company_information": 0.02, "service": 0.96, "sales": 0.005,
+        "product": 0.005, "mixed": 0.005, "ambiguous": 0.005
+      }
+    },
+    "needs_clarification": {"type": "noul", "noul": 0.05},
+    "multiple_intents": {"type": "noul", "noul": 0.03}
+  },
+  "usage": {"input_tokens": 240, "output_tokens": 0, "cost": 0.000072}
+}
+```
+
+Внутренний `RoutingDecision` сохраняет intent, workflow_id, needs_clarification,
+reason_code и пустые knowledge_queries: Jev не генерирует строки поиска.
+`TextWorkflowRouter` проверяет контракт и выбирает только один из двух неизменяемых
+планов. Произвольные Workflow и идентификаторы специалистов не исполняются.
+
+`prepare_decision_context()` создаёт копию текущего сообщения и до 12 последних
+реплик; история ограничена 6000 символами после очистки. Последнее входящее,
+совпадающее с текущим сообщением, исключается без расширения выборки.
 
 Decision не получает `ClientState`, `Lead`, отдельные поля имени, телефона, бюджета,
 размеров и прочие поля заявки, идентификаторы клиента, операции и сессии, поколение
@@ -229,70 +291,36 @@ Decision не получает `ClientState`, `Lead`, отдельные пол�
 могут остаться в свободном тексте. Прочие сведения из свободного текста не извлекаются
 универсальным PII-распознавателем. Внешних API, NER и новых зависимостей нет;
 regex используются только для очистки идентификаторов, не для классификации.
-Неоднозначные продолжения без достаточного
-контекста, товарные, продажные и смешанные вопросы инструкция направляет в Legacy.
-Python не перечитывает слова клиента для классификации.
 
-Строгий frozen-контракт `RoutingDecision`:
+Timeout, HTTP/transport, invalid JSON, отсутствие ответа, refusal и ошибка внешнего
+контракта дают один Legacy fallback без повторного Decisions-запроса. Неожиданные
+программные исключения не подменяются fallback: безопасное событие с request_id,
+этапом, типом исключения и кодом `decision_internal_error`, затем OrchestrationError
+на существующую границу API (HTTP 409 и только error_code). Тексты исключений и
+traceback не логируются, CancelledError распространяется. Флаг completion_received
+сохраняется после полученного, но отклонённого ответа, включая invalid JSON HTTP 200
+и внутренний сбой после получения. Объединение флага не удваивает учёт обращения.
+Тестовые обращения не создают строки api_calls; production accounting не изменён.
 
-```json
-{
-  "intent": "service",
-  "workflow_id": "knowledge_support",
-  "knowledge_queries": ["адрес шоурума", "условия посещения салона"],
-  "needs_clarification": false,
-  "reason_code": "service_question"
-}
-```
-
-Допустимые `intent`: `information`, `service`, `sales`, `product`, `mixed`, `ambiguous`.
-`reason_code` — одна из коротких категорий: `information_question`, `service_question`,
-`sales_request`, `product_question`, `mixed_request`, `unclear_request`,
-`context_followup`, `clarification_required`. Внутренний fallback использует `decision_error`.
-Модель не раскрывает рассуждения, не формирует ответ клиенту и не получает инструментов.
-
-Парсер отклоняет не-JSON, лишние и повторные поля, отсутствие обязательных полей,
-неверные типы, неизвестные категории и Workflow, более трёх запросов, пустые,
-повторные запросы и строки длиннее 200 символов. Сырой результат ограничен 4000
-символами. `knowledge_support` допускает только `information`/`service` и минимум
-один запрос. `TextWorkflowRouter` получает типизированное решение и выбирает
-зарегистрированный неизменяемый план; динамических имён агентов и Workflow нет.
-
-Ошибка провайдера, timeout (10 секунд), обрезанный completion, некорректное решение
-или неизвестный маршрут приводят к одному Legacy-вызову. Повторного Decision-вызова
-нет. HTTP/транспортные ошибки и `APIError` сохраняют `decision_provider_error`,
-тайм-аут Decision — `decision_timeout`, нарушения JSON/контракта —
-`invalid_routing_decision`. Неожиданные программные ошибки при подготовке контекста,
-вызове или разборе ответа не запускают Legacy: после отдельного безопасного события
-пробрасывается существующий `OrchestrationError("ai_core", "decision_internal_error")`.
-Граница API возвращает прежний HTTP 409 с единственным безопасным `error_code`,
-без технических деталей. `asyncio.CancelledError` распространяется наружу без
-преобразования в fallback или внутреннюю ошибку; `BaseException` не перехватывается.
-`needs_clarification` передаётся Support
-как метаданные: окончательное уточнение или ответ формирует специалист по evidence.
-Composer и Validator сохранены. Признак получения completion объединяется логическим
-«или», в том числе при отклонённом Decision и последующей ошибке; двойного учёта
-одного обращения нет. Если completion уже получен, а затем произошёл внутренний сбой,
-`OrchestrationError.completion_received` остаётся `True`, даже если `DecisionResult`
-не сформирован. Production сохраняет прежний `record_api_call()`, тестовый чат
-и CLI не пишут статистику в клиентскую БД.
-
-Примеры **ожидаемых решений модели**, не Python-правила и не результаты live-приёмки:
-
-| Обращение | Workflow и пример поисковой задачи |
-| --- | --- |
-| «Можно посмотреть диван вживую?», «Как к вам добраться?» | `knowledge_support`: адрес и посещение шоурума |
-| После вопроса о салоне: «А в субботу?», «После шести можно?» | `knowledge_support`: часы работы с учётом истории |
-| После вопроса о доставке: «А в Гродно?» | `knowledge_support`: география и условия доставки |
-| «Сколько стоит диван?», «Подберите диван с доставкой» | `legacy_consultation`, запросы знаний не нужны |
-| «А сколько?» без понятного контекста | `legacy_consultation` |
+Официальные источники, проверены 5 декабря 2026:
+[модель](https://openrouter.ai/typesafe/jev-1.13),
+[Decisions API](https://openrouter.ai/docs/guides/features/decisions),
+[схема](https://openrouter.ai/docs/guides/features/decisions-schema).
 
 ### Knowledge и Support
 
 LLM выполняет смысловое планирование запросов; Python выполняет контролируемый
 локальный поиск. Это query planning, **не embeddings-based semantic search**.
-`KnowledgeSpecialist` принимает только проверенный `RoutingDecision` и вызывает
-`KnowledgeRetriever.retrieve(queries, documents)`. Он не генерирует ответ клиенту.
+`KnowledgeSpecialist` принимает проверенный `RoutingDecision` и сначала вызывает
+`KnowledgeQueryPlanner` через Chat Completions. Planner использует `support_model`,
+при пустом значении — основную модель; получает очищенное сообщение и ограниченную
+историю, возвращает строгий JSON `{"knowledge_queries":["запрос"]}`. Парсер требует
+1–3 уникальные непустые строки до 200 символов, без лишних и повторных ключей;
+сырой ответ ограничен 4000 символами. При ожидаемой ошибке поиска не выдумывается:
+используются до трёх исходных очищенных фрагментов сообщения и истории по 200 символов.
+Неожиданный сбой прекращает цепочку, отмена распространяется. Planner работает только
+на маршруте `knowledge_support`, не вызывается для Legacy. Затем Python вызывает
+`KnowledgeRetriever.retrieve(queries, documents)`. Knowledge не пишет ответ клиенту.
 Интерфейс допускает будущую замену backend без изменения Workflow.
 
 `LocalKnowledgeRetriever` использует снимок `KnowledgeBase.documents`, NFKC,
@@ -320,37 +348,34 @@ Support получает вопрос, историю, состояние, ме�
 
 ### Model Profiles и настройки
 
-| Роль | Выбор модели | Лимит генерации |
+| Роль | Выбор модели | API |
 | --- | --- | --- |
-| Legacy | существующий `model` | прежний `max_completion_tokens`, по умолчанию 1000 |
-| Decision | `decision_model`, пусто → `model` | `decision_max_tokens`, по умолчанию 256 |
-| Support | `support_model`, пусто → `model` | прежний `max_completion_tokens` |
+| Legacy | существующий `model` | Chat Completions, прежний лимит |
+| Decision | `decision_api_model`, default `typesafe/jev-1.13` | Decisions, без max_tokens |
+| Query Planner и Support | `support_model`, пусто → `model` | Chat Completions, прежний лимит |
 
-В существующей форме «Настройки» доступны эти три модели, лимит Decision (16–2048),
-`decision_system_prompt` и `support_system_prompt` (каждый непустой, до 12 000 символов).
-Все значения сохраняются атомарно в таблице `settings`. При отсутствии новых ключей
-используются значения по умолчанию; обязательной миграции SQLite нет. Backend читает
-согласованный снимок настроек на каждом запросе тестового чата: следующий запрос
-применяет изменения без перезапуска, текущий продолжает со своим снимком.
-`model` остаётся основной и резервной моделью; production не использует role overrides.
-Legacy `SYSTEM_PROMPT` не менялся.
+Существующая форма «Настройки» сохраняет эти модели, `decision_min_confidence`,
+`decision_policy`, `knowledge_query_planner_prompt`, `support_system_prompt`.
+Все три текстовые инструкции непустые, максимум 12 000 символов. Сохранение атомарно
+в существующей таблице settings, backend читает согласованный снимок на следующем
+тестовом запросе. Значения переживают перезапуск, новых таблиц и миграций нет.
+Старые ключи `decision_model`, `decision_max_tokens`, `decision_system_prompt`
+не удаляются и не переиспользуются новым Decision Layer. Основная production-модель,
+Legacy prompt/parser и механизм очереди сохранены.
 
-CLI использует ту же фабрику и промпты по умолчанию без доступа к серверной БД.
-В `.env.model-test` добавлены необязательные `MODEL_TEST_DECISION_MODEL` и
-`MODEL_TEST_SUPPORT_MODEL`; пустое или отсутствующее значение использует
-`MODEL_TEST_MODEL`. `--model` меняет основную модель CLI.
+CLI читает `MODEL_TEST_DECISION_API_MODEL` и `MODEL_TEST_DECISION_MIN_CONFIDENCE`
+из явного `.env.model-test`. Старый `MODEL_TEST_DECISION_MODEL` игнорируется.
+`MODEL_TEST_SUPPORT_MODEL`, `MODEL_TEST_MODEL` и `--model` сохранены. Реальный файл
+с ключами автоматически не меняется. CLI не обращается к серверной SQLite.
 
-Сервисный и Legacy-пути используют по два LLM-вызова (Decision + Support/Legacy),
-по одному на роль. Composer, Validator и Retrieval модель не вызывают. Нет повторного
-вызова для JSON, автоматической смены модели, провайдера или ценового маршрутизатора.
-`OpenRouterClient.complete(max_tokens=...)` принимает отдельный лимит, прежние вызовы
-без аргумента сохраняют поведение. [OpenRouter API](https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request)
-продолжает принимать `max_tokens`, но помечает его устаревшим в пользу
-`max_completion_tokens`; сохранён совместимый параметр существующего клиента.
-Provider structured output не включён: совместимость конкретной модели не проверялась,
-строгий Python parser обязателен. Учёт стоимости по токенам оставлен на будущий этап.
-Конкретные быстрые ID и цены не зашиты: владелец выбирает модели в OpenRouter,
-проверяет JSON, русский язык, задержку и стоимость в ручной приёмке.
+Сервисный путь: Jev → Query Planner → Python Retrieval → Support → Composer → Validator
+(три платных модельных вызова). Legacy: Jev → Legacy → Composer → Validator (два).
+Дополнительный Planner увеличивает стоимость и задержку; панель учитывает два
+последовательных Chat Completions вызова в тайм-ауте ожидания.
+Диагностика тестового чата показывает фактические model/provider, confidence,
+intent/workflow, input/output tokens и cost, если он присутствует. Cost берётся только
+из usage OpenRouter, самостоятельно по токенам не вычисляется. Стоимость Planner и
+Support отдельно не измеряется. История, state, вопросы и сырые ответы не логируются.
 
 ### Идентификаторы и изоляция сессий
 
@@ -487,8 +512,8 @@ Umnico ещё не подтверждён. Access-log backend отключён; 
 | `POST /admin/chats/{chat_id}/send-text` | Ручная отправка по указанному каналу |
 | `GET /admin/status` | Журнал обращений к API, последняя ошибка, состояние обработчика и причина отключения |
 | `POST /admin/test-chat/reply` | Тестовая консультация без записи переписки и отправки в Umnico |
-| `GET /admin/settings` | Модели Legacy/Decision/Support, лимит Decision и оба системных промпта с defaults для старой SQLite |
-| `PUT /admin/settings` | Атомарное сохранение непустого подмножества `model`, `decision_model`, `support_model`, `decision_max_tokens`, `decision_system_prompt`, `support_system_prompt`; ответ содержит сохранённые поля. Старые payload сохраняют совместимость |
+| `GET /admin/settings` | Модели Legacy/Decision API/Support, порог, policy и промпты Planner/Support с defaults для старой SQLite |
+| `PUT /admin/settings` | Атомарное сохранение непустого подмножества `model`, `decision_api_model`, `decision_min_confidence`, `support_model`, `decision_policy`, `knowledge_query_planner_prompt`, `support_system_prompt`; ответ содержит сохранённые поля |
 | `POST /admin/knowledge/reload` | Атомарное обновление полных материалов бизнеса; ответ `{"documents": N}`, при ошибке 409 и сохранение предыдущей версии |
 
 `chat_id` — локальный идентификатор приложения, не ID обращения Umnico.

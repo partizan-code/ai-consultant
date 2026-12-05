@@ -338,19 +338,23 @@ def test_panel_settings_status_and_reload(backend: SimpleNamespace) -> None:
     assert not app.exception
     app.radio(key="panel_section").set_value("Настройки").run()
     app.text_input[0].set_value("new/model")
-    app.text_input(key="settings_decision_model").set_value("fast/model")
+    app.text_input(key="settings_decision_api_model").set_value("fast/model")
     app.text_input(key="settings_support_model").set_value("support/model")
-    app.number_input(key="settings_decision_max_tokens").set_value(320)
-    app.text_area(key="settings_decision_system_prompt").set_value("Новая инструкция Decision.")
+    app.number_input(key="settings_decision_min_confidence").set_value(0.85)
+    app.text_area(key="settings_decision_policy").set_value("Новая инструкция Decision.")
     app.text_area(key="settings_support_system_prompt").set_value("Новая инструкция Support.")
+    app.text_area(key="settings_knowledge_query_planner_prompt").set_value(
+        "Новая инструкция Planner."
+    )
     button(app, "Сохранить настройки").click().run()
     assert backend.settings == {
         "model": "new/model",
-        "decision_model": "fast/model",
+        "decision_api_model": "fast/model",
         "support_model": "support/model",
-        "decision_max_tokens": 320,
-        "decision_system_prompt": "Новая инструкция Decision.",
+        "decision_min_confidence": 0.85,
+        "decision_policy": "Новая инструкция Decision.",
         "support_system_prompt": "Новая инструкция Support.",
+        "knowledge_query_planner_prompt": "Новая инструкция Planner.",
     }
     button(app, "Обновить базу знаний").click().run()
     assert any("документов — 2" in item.value for item in app.success)
@@ -1212,9 +1216,9 @@ def test_timer_keeps_settings_edits_and_shows_current_saved_values(
     app.radio(key="panel_section").set_value("Настройки").run()
     app.session_state["settings_model"] = "unsaved/model"
     app.session_state["settings_support_system_prompt"] = "Несохранённая инструкция"
-    app.session_state["settings_decision_model"] = "unsaved/decision"
+    app.session_state["settings_decision_api_model"] = "unsaved/decision"
     app.session_state["settings_support_model"] = "unsaved/support"
-    app.session_state["settings_decision_system_prompt"] = "Несохранённая инструкция Decision"
+    app.session_state["settings_decision_policy"] = "Несохранённая инструкция Decision"
     app.run()
     backend.settings = {"model": "external/model"}
     backend.calls.clear()
@@ -1223,11 +1227,9 @@ def test_timer_keeps_settings_edits_and_shows_current_saved_values(
     assert not app.exception
     assert app.session_state["settings_model"] == "unsaved/model"
     assert app.session_state["settings_support_system_prompt"] == "Несохранённая инструкция"
-    assert app.session_state["settings_decision_model"] == "unsaved/decision"
+    assert app.session_state["settings_decision_api_model"] == "unsaved/decision"
     assert app.session_state["settings_support_model"] == "unsaved/support"
-    assert (
-        app.session_state["settings_decision_system_prompt"] == "Несохранённая инструкция Decision"
-    )
+    assert app.session_state["settings_decision_policy"] == "Несохранённая инструкция Decision"
     assert any("external/model" in item.value for item in app.caption)
     assert backend.calls == [("GET", "settings", None)]
 

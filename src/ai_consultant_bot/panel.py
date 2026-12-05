@@ -14,7 +14,11 @@ from streamlit.delta_generator import DeltaGenerator
 
 from ai_consultant_bot.ai_core.decision import (
     DECISION_PROMPT_MAX_CHARS,
-    DEFAULT_DECISION_SYSTEM_PROMPT,
+    DEFAULT_DECISION_POLICY,
+)
+from ai_consultant_bot.ai_core.query_planner import (
+    DEFAULT_KNOWLEDGE_QUERY_PLANNER_PROMPT,
+    QUERY_PLANNER_PROMPT_MAX_CHARS,
 )
 from ai_consultant_bot.ai_core.support import (
     DEFAULT_SUPPORT_SYSTEM_PROMPT,
@@ -683,11 +687,11 @@ def show_settings(settings: Settings) -> None:
             "Основная модель используется в production. Decision и Support работают в тестовом чате."
         )
         decision_model = st.text_input(
-            "Decision Model",
-            value=data.get("decision_model", ""),
+            "Decision Model (OpenRouter Decisions API)",
+            value=data.get("decision_api_model", "typesafe/jev-1.13"),
             max_chars=settings.model_max_chars,
-            key="settings_decision_model",
-            help="Пустое значение использует основную модель Legacy.",
+            key="settings_decision_api_model",
+            help="Отдельная модель Decisions API, по умолчанию typesafe/jev-1.13.",
         )
         support_model = st.text_input(
             "Support Model",
@@ -696,19 +700,30 @@ def show_settings(settings: Settings) -> None:
             key="settings_support_model",
             help="Пустое значение использует основную модель Legacy.",
         )
-        decision_tokens = st.number_input(
-            "Лимит токенов Decision",
-            min_value=16,
-            max_value=2048,
-            value=data.get("decision_max_tokens", 256),
-            key="settings_decision_max_tokens",
+        decision_confidence = st.number_input(
+            "Минимальный confidence Decision",
+            min_value=0.0,
+            max_value=1.0,
+            value=float(data.get("decision_min_confidence", 0.80)),
+            step=0.05,
+            key="settings_decision_min_confidence",
+            help="Предварительный порог; требует проверки на размеченных диалогах.",
         )
         decision_prompt = st.text_area(
-            "Инструкция Decision Layer",
-            value=data.get("decision_system_prompt", DEFAULT_DECISION_SYSTEM_PROMPT),
+            "Decision Policy",
+            value=data.get("decision_policy", DEFAULT_DECISION_POLICY),
             max_chars=DECISION_PROMPT_MAX_CHARS,
             height=260,
-            key="settings_decision_system_prompt",
+            key="settings_decision_policy",
+        )
+        planner_prompt = st.text_area(
+            "Knowledge Query Planner Prompt",
+            value=data.get(
+                "knowledge_query_planner_prompt", DEFAULT_KNOWLEDGE_QUERY_PLANNER_PROMPT
+            ),
+            max_chars=QUERY_PLANNER_PROMPT_MAX_CHARS,
+            height=200,
+            key="settings_knowledge_query_planner_prompt",
         )
         support_prompt = st.text_area(
             "Инструкция Support Specialist",
@@ -724,10 +739,11 @@ def show_settings(settings: Settings) -> None:
                 "settings",
                 {
                     "model": model,
-                    "decision_model": decision_model,
+                    "decision_api_model": decision_model,
                     "support_model": support_model,
-                    "decision_max_tokens": decision_tokens,
-                    "decision_system_prompt": decision_prompt,
+                    "decision_min_confidence": decision_confidence,
+                    "decision_policy": decision_prompt,
+                    "knowledge_query_planner_prompt": planner_prompt,
                     "support_system_prompt": support_prompt,
                 },
             )

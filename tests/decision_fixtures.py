@@ -16,19 +16,67 @@ def decision_data(*, workflow="knowledge_support", queries=("доставка",)
     }
 
 
+def decision_response_data(*, workflow="knowledge_support", queries=(), **overrides):
+    intent = overrides.pop("intent", "service" if workflow == "knowledge_support" else "ambiguous")
+    if intent == "information":
+        intent = "company_information"
+    return {
+        "id": "gen-dec-synthetic",
+        "model": "typesafe/jev-1.13-test",
+        "provider": "TypeSafe",
+        "answers": {
+            "primary_intent": {
+                "type": "choice",
+                "choice": intent,
+                "confidence": 0.96,
+                "probabilities": {
+                    key: 1.0 if key == intent else 0.0
+                    for key in (
+                        "company_information",
+                        "service",
+                        "sales",
+                        "product",
+                        "mixed",
+                        "ambiguous",
+                    )
+                },
+            },
+            "needs_clarification": {
+                "type": "noul",
+                "noul": 1.0 if overrides.get("needs_clarification") else 0.0,
+            },
+            "multiple_intents": {"type": "noul", "noul": 0.0},
+        },
+        "usage": {
+            "input_tokens": 240,
+            "output_tokens": 0,
+            "cost": 0.000072,
+            "input_tokens_details": {"cached_tokens": 0},
+        },
+    }
+
+
 def decision_completion(**kwargs):
+    return httpx.Response(200, json=decision_response_data(**kwargs))
+
+
+def is_decision(payload):
+    return "questions" in payload
+
+
+def is_query_planner(payload):
+    return "messages" in payload and "knowledge_queries" in payload["messages"][0]["content"]
+
+
+def planner_completion(queries=("доставка", "гарантия", "адрес")):
     return httpx.Response(
         200,
         json={
             "choices": [
                 {
                     "finish_reason": "stop",
-                    "message": {"content": json.dumps(decision_data(**kwargs))},
+                    "message": {"content": json.dumps({"knowledge_queries": list(queries)})},
                 }
             ]
         },
     )
-
-
-def is_decision(payload):
-    return "workflows" in json.loads(payload["messages"][1]["content"])

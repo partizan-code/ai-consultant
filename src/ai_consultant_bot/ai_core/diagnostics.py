@@ -19,6 +19,24 @@ def workflow_trace(result: OrchestrationResult, knowledge: Sequence[KnowledgeDoc
         "request_id": result.request_id,
         "workflow_id": result.agent_id,
         "status": result.steps[-1].result.status.value,
+        "decision": (
+            {
+                "model": result.routing.response.model if result.routing.response else None,
+                "provider": result.routing.response.provider if result.routing.response else None,
+                "confidence": result.routing.confidence,
+                "intent": result.routing.decision.intent,
+                "workflow": result.routing.decision.workflow_id,
+                "cost": result.routing.response.usage.cost if result.routing.response else None,
+                "input_tokens": result.routing.response.usage.input_tokens
+                if result.routing.response
+                else None,
+                "output_tokens": result.routing.response.usage.output_tokens
+                if result.routing.response
+                else None,
+            }
+            if result.routing
+            else None
+        ),
         "steps": [
             *(
                 [

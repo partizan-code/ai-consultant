@@ -10,6 +10,7 @@ from types import MappingProxyType
 from typing import Literal, Protocol
 
 from ai_consultant_bot.consultation import Consultation
+from ai_consultant_bot.decisions import DecisionsResponse
 from ai_consultant_bot.knowledge import KnowledgeDocument
 from ai_consultant_bot.storage import Lead
 
@@ -53,7 +54,7 @@ class RequestMetadata:
 
 @dataclass(frozen=True)
 class RoutingDecision:
-    intent: Literal["information", "service", "sales", "product", "mixed", "ambiguous"]
+    intent: Literal["company_information", "service", "sales", "product", "mixed", "ambiguous"]
     workflow_id: Literal["knowledge_support", "legacy_consultation"]
     knowledge_queries: tuple[str, ...]
     needs_clarification: bool
@@ -75,6 +76,8 @@ class DecisionResult:
     decision: RoutingDecision
     completion_received: bool = False
     error_code: str | None = None
+    response: DecisionsResponse | None = None
+    confidence: float | None = None
 
 
 @dataclass(frozen=True)

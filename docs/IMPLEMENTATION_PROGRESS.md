@@ -5,97 +5,116 @@
 Актуально на 5 декабря 2026 года. Основные возможности первой версии реализованы.
 Этот документ содержит текущую сводку готовности и границы проверки.
 
-## Текущий этап: минимизация данных и ошибки Decision Layer
+## Текущий этап: Jev через OpenRouter Decisions API
 
-Исходный HEAD — `c1fa476`. Сохранён тестовый путь Decision LLM → Python Router →
-Knowledge Retrieval → Support → Composer → Validator; продажи, товары, смешанные
-и неоднозначные вопросы идут через Decision → Legacy → Composer → Validator.
-Production-очередь и подсказки сохраняют `LegacyAgentRouter`, прежний `model`,
-промпт, парсер, Lead, `cleared_fields` и гарантии отправки; Decision они не вызывают.
+Режим DEVELOPMENT. Исходный HEAD — `7707468`; рабочее дерево перед задачей было
+чистым. Предыдущая минимизация Decision Context и обработка неожиданных ошибок
+сохранены. Новый путь работает только в административном тестовом чате и CLI
+`model-test`. Production-очередь и подсказки продолжают использовать прежнюю
+фабрику Legacy, модель `model`, prompt/parser, Lead и механизм отправки.
 
-Decision получает только очищенное текущее сообщение, ограниченную историю
-и описания двух разрешённых Workflow. `prepare_decision_context()` создаёт
-типизированную копию без `ClientState`, Lead, отдельных полей заявки (имени,
-телефона, бюджета, размеров и других), ID клиента/операции/сессии, поколения
-сессии, внутренних метаданных, знаний и публикации. Выбираются до 12 последних
-реплик, история после очистки ограничена 6000 символами; порядок и оба направления
-сохраняются. Точное совпадение последнего входящего с текущим исключает дубль
-без расширения выбранной истории.
+`OpenRouterClient.decisions()` отправляет POST на `/api/alpha/decisions` через
+существующий HTTP-клиент, с тем же OpenRouter API Key, transport, proxy и тайм-аутами.
+URL строится централизованно вне `/api/v1`. Payload: только model/state/questions,
+без messages/max_tokens/temperature/stream. SDK TypeSafe, отдельного ключа,
+новых внешних сервисов и зависимостей нет.
 
-До обрезки и сериализации локально заменяются известное полное имя, известный
-телефон и очевидные номера, email, явные номера заказа/договора и распознаваемые
-адреса улицы с домом. Используются нейтральные маркеры `[CLIENT_NAME]`, `[PHONE]`,
-`[EMAIL]`, `[ORDER_ID]`, `[ADDRESS]`; город и смысл вопроса сохраняются.
-Одинаковые правила действуют для текущего сообщения и истории. Исходный запрос
-не меняется; Support и Legacy получают оригинальный контекст в прежнем объёме.
-Это не полная анонимизация: неизвестные и склонённые имена, непомеченные номера,
-нестандартные телефоны/адреса и прочие сведения свободного текста могут сохраниться.
-NER, внешних сервисов и новых зависимостей нет; regex не определяют намерение.
-Подробные правила и ограничения описаны в [архитектуре](ARCHITECTURE.md#decision-layer-и-правила-workflow).
+В одном запросе: `primary_intent` Choice (company_information/service/sales/product/
+mixed/ambiguous), `needs_clarification` Noul, `multiple_intents` Noul.
+Типизированные контракты проверяют ключи, примитивы, Choice, числа и probabilities;
+Score/Box зарезервированы без реализации. `DecisionsResponse` содержит обязательные
+model/answers/usage, необязательные id/provider; usage сохраняет input/output tokens,
+необязательный cost и дополнительные JSON-поля. Ответ и эффективный confidence
+передаются в DecisionResult. Формат и полный синтетический пример ответа —
+в [архитектуре](ARCHITECTURE.md#decision-layer-и-правила-workflow); реальные платные
+запросы для получения примера не выполнялись.
 
-Ошибки провайдера и транспорта сохраняют `decision_provider_error`, timeout —
-`decision_timeout`, ошибки JSON/контракта — `invalid_routing_decision` и прежний
-однократный Legacy fallback. Неожиданные программные ошибки при подготовке,
-вызове или разборе Decision останавливают Workflow без Legacy. Существующий
-`OrchestrationError` передаёт `decision_internal_error` через прежнюю границу API:
-HTTP 409 и только безопасный код. `CancelledError` распространяется наружу.
-Модели, системные промпты, контракт решения, классификация и специалисты не менялись.
+Python допускает Knowledge/Support только для company_information/service при
+достаточной уверенности. Остальные намерения, уточнение, несколько намерений,
+низкая уверенность, отказ и ожидаемые ошибки идут в Legacy. Все пороговые решения
+сосредоточены в одной функции: Choice confidence >= `decision_min_confidence`,
+по умолчанию 0.80; при отсутствии confidence используется probability победителя;
+при отсутствии обеих оценок — Legacy. Для Noul положительный результат >= 0.5.
+Confidence не гарантирует правильность. Окончательные пороги требуют размеченных
+диалогов LEX'S; качество реальной классификации автономными mocks не подтверждено.
 
-В существующей форме настроек сохраняются `model`, `decision_model`, `support_model`,
-`decision_max_tokens` (256 по умолчанию), `decision_system_prompt` и
-`support_system_prompt`. Пустые role models используют основную модель. Сохранение
-атомарно, backend применяет согласованный снимок без рестарта. Старые SQLite без
-новых ключей совместимы: схема и начальные записи не меняются. CLI читает
-необязательные `MODEL_TEST_DECISION_MODEL` и `MODEL_TEST_SUPPORT_MODEL` из явного
-тестового файла. Локальный файл с реальными ключами не изменялся.
+Jev не формирует knowledge_queries. В Knowledge выделен генеративный
+KnowledgeQueryPlanner: Chat Completions, Support Model или основная модель,
+очищенное сообщение и ограниченная история, отдельный настраиваемый prompt,
+строгий JSON с 1–3 запросами до 200 символов. Python Retrieval сохраняет прежний
+backend и максимум четыре фрагмента. При ожидаемой ошибке Planner используются
+ограниченные исходные очищенные фрагменты сообщения и истории, без выдуманных
+переформулировок. На Legacy Planner не вызывается.
 
-Диагностика внутренних ошибок содержит только `request_id`, роль `decision`, этап,
-тип исключения и код; текст исключения и traceback не логируются. В логи не попадают
-промпты, история, поля клиента, поисковые запросы, документы или сырые ответы.
-Тестовые запросы не создают клиентские записи и API
-accounting в SQLite; production сохраняет прежний однократный учёт. Признак
-получения completion объединяется без удвоения обращения, включая отклонённое решение
-и внутренний сбой после получения completion: флаг остаётся в `OrchestrationError`,
-даже если `DecisionResult` ещё не сформирован.
+Цепочки: Jev → Planner → Retrieval → Support → Composer → Validator (три модельных
+вызова) и Jev → Legacy → Composer → Validator (два). Дополнительные стоимость и
+задержка Planner отражены в документации и тайм-ауте панели. Диагностика показывает
+фактические model/provider, confidence, intent/workflow, input tokens и cost из
+OpenRouter usage при наличии; стоимость по токенам самостоятельно не вычисляется.
+Стоимость Planner/Support и суммарный денежный учёт пока не добавлены.
+
+В «Настройках»: Decision Model (OpenRouter Decisions API), minimum confidence,
+Decision Policy, Knowledge Query Planner Prompt, Support Model, Support System Prompt
+и прежняя основная модель Legacy. Значения сохраняются атомарно в settings,
+переживают перезапуск, применяются к следующему запросу без рестарта. Старые
+SQLite работают без новых таблиц/миграций. `decision_model`, `decision_max_tokens`,
+`decision_system_prompt` сохраняются в БД, но не используются новым Decision Layer.
+CLI поддерживает MODEL_TEST_DECISION_API_MODEL и MODEL_TEST_DECISION_MIN_CONFIDENCE;
+старый MODEL_TEST_DECISION_MODEL игнорируется. MODEL_TEST_MODEL/SUPPORT_MODEL сохранены.
+Локальные файлы с реальными ключами, рабочая БД и база знаний не изменялись.
+
+Сохранены redaction до обрезки, до 12 реплик/6000 символов истории, исключение дубля
+текущего сообщения, отсутствие Lead и внутренних ID в state. Оригинальный AgentRequest
+не меняется; Support/Legacy получают исходный контекст. Это минимизация, не полная
+анонимизация. В логах отсутствуют state, история, вопросы, промпты, сырые ответы и
+тексты исключений. Неожиданные ошибки останавливают цепочку через существующую
+границу ошибок с безопасным кодом; CancelledError распространяется. Ожидаемые ошибки
+не повторяют запрос. completion_received сохраняется, в том числе при отклонённом
+ответе HTTP 200 и последующей ошибке. Тестовые запросы не пишут api_calls; прежний
+production accounting и учёт одного обращения не изменены.
 
 | Проверка на Windows, Python 3.13.18 | Результат |
 | --- | --- |
-| Целевой `tests/test_decision.py` перед последней проверкой границы выборки истории | 98 тестов прошли, без предупреждений |
-| Итоговый `mise run test`, включая последнюю проверку | 762 теста прошли за 91,06 с, без предупреждений; добавлены 40 сценариев, всего 99 в `test_decision.py` |
+| Целевой `tests/test_decision.py` | 102 passed, 3.69 с |
+| Целевые ModelDialogue, настройки панели и Decision | 167 passed, 52.21 с до последних дополнительных сценариев |
+| Итоговый `mise run test` на итоговом коде приложения | 765 passed, 83.06 с, без предупреждений |
+| Финальный `tests/test_text_workflow.py` после уточнения mocks сброса и production isolation | 90 passed, 1.12 с; код приложения после полного прогона не менялся |
 | `mise run lint` | Успешно, весь проект |
-| `mise run format-check` | Успешно, 87 Python-файлов |
-| `git diff --check`, локальные ссылки затронутых документов, проверка итогового diff | Успешно |
+| `mise run format-check` | Успешно, 89 Python-файлов |
+| `git diff --check`, локальные ссылки затронутой документации | Успешно |
 
-MockTransport проверяет фактический отправляемый JSON, отсутствие структурированного
-Lead и ID, очистку текущей реплики и обеих сторон истории, сохранение города, дат,
-контекстных продолжений, лимитов, порядка и оригинального запроса. Проверено сохранение
-полного контекста Support/Legacy. `RuntimeError`, `AttributeError`, `TypeError`
-искусственно вызваны до запроса, при вызове и после completion: Legacy не запускается,
-диагностика не раскрывает данные, флаг completion сохраняется, HTTP-ответ безопасен.
-Проверены отмена без fallback, прежние операционные ошибки без повторного Decision,
-Model Profiles, тестовый чат, production Legacy и существующий API accounting.
-Все проверки используют временные SQLite, синтетические настройки, MockTransport,
-ASGI и Streamlit AppTest. Hooks и глобальная конфигурация mise изолированы,
-`uv` работает offline с `--no-sync`; рабочие `.env`, БД, VPS и реальные API не используются.
-Новых зависимостей, таблиц, коннекторов и миграций нет; `uv.lock` не менялся.
+Проверены точный endpoint/auth/payload и общий transport, все intent, пороги,
+отсутствие optional confidence/cost, malformed/unknown/refusal/missing answers,
+HTTP/timeout/transport/invalid JSON, отмена и внутренние исключения, сохранение
+usage, исходного контекста и completion. Проверены Planner/Support models, fallback
+retrieval по исходному вопросу, отсутствие Planner в Legacy и Decisions в production,
+горячие атомарные настройки, старые ключи SQLite, диагностика и отсутствие клиентских
+записей/статистики. Полный набор включает прежние Legacy, Support, Knowledge,
+Composer/Validator, ModelDialogue, CLI, коннекторы, очереди, отправки и миграции.
 
-MockTransport проверяет передачу контекста, обработку заданных решений и безопасность
-исполнения, **не качество реальной LLM-классификации**. Качество русскоязычных решений,
-ответов и устойчивость к prompt injection требуют ручной приёмки на выбранной модели.
-Лексический retrieval ограничен совпадениями и качеством запросов; корректные evidence
-ID не доказывают смысловую достоверность каждой фразы. Браузерная визуальная проверка,
-macOS/Linux и платные вызовы не выполнялись. Конкретные модели и цены не рекомендованы:
-раздельные модели по умолчанию пусты, используется прежняя основная модель.
+При первых запусках выявлены ограничения прав на существующие temp/cache pytest,
+неверная передача Windows-пути через PYTEST_ADDOPTS, устаревшие mocks и недостающий
+импорт в новых тестах; исправлены до успешного итогового прогона. Проверки использовали
+новые временные каталоги и SQLite, MockTransport/ASGI/Streamlit AppTest. Hooks и
+глобальная конфигурация mise изолированы, uv offline/--no-sync; рабочие .env, VPS и
+реальные внешние API не использовались. Браузерная визуальная проверка и macOS/Linux
+не выполнялись. Retrieval остаётся лексическим; качество Jev, запросов Planner,
+русскоязычных ответов и устойчивость к injection требуют отдельной ручной приёмки.
 
-Изменённые файлы этапа:
+Изменённые файлы (относительно корня):
 
-- `src/ai_consultant_bot/ai_core/decision.py`.
-- `tests/test_decision.py`.
-- `docs/ARCHITECTURE.md`, `docs/IMPLEMENTATION_PROGRESS.md`.
+- `src/ai_consultant_bot/decisions.py` (новый), `openrouter.py`, `config.py`.
+- `src/ai_consultant_bot/ai_core/decision.py`, `query_planner.py` (новый),
+  `contracts.py`, `routing.py`, `knowledge.py`, `text_workflow.py`, `diagnostics.py`.
+- `src/ai_consultant_bot/admin.py`, `web.py`, `storage.py`, `panel.py`,
+  `model_sandbox.py`, `model_sandbox_panel.py`.
+- `tests/decision_fixtures.py`, `test_decision.py`, `test_text_workflow.py`,
+  `test_support_integration.py`, `test_model_sandbox.py`, `test_sandbox_chat.py`, `test_panel.py`.
+- `docs/ARCHITECTURE.md`, `ADMIN_PANEL.md`, `ROADMAP.md`, `SETUP.md`, `IMPLEMENTATION_PROGRESS.md`.
 
-Изменения оставлены локально на `main`, upstream `origin/main`. Staging, commit,
-push, merge и PR не выполнялись; состояние remote не обновлялось.
-Ближайшее действие — ручная приёмка моделей по [дорожной карте](ROADMAP.md).
+Изменения локальны на `main`, upstream `origin/main`, исходный HEAD `7707468`.
+Staging, commit, push, merge и обновление remote refs не выполнялись. Ближайшая
+задача — ручная приёмка и подбор порогов по [дорожной карте](ROADMAP.md).
 
 ## Предыдущий этап: текстовый Workflow
 

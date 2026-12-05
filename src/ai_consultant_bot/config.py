@@ -34,6 +34,9 @@ class Settings:
     knowledge_base_path: Path = Path("knowledge_base")
     log_level: str = "INFO"
     default_model: str = "openai/gpt-6.1-sol"
+    decision_api_model: str = "typesafe/jev-1.13"
+    decision_min_confidence: float = 0.80
+    # Retired Chat Completions settings; never used by the Jev layer.
     decision_model: str = ""
     support_model: str = ""
     decision_max_tokens: int = 256
@@ -167,7 +170,15 @@ class Settings:
             raise ValueError("Webhook limit and name must be set")
         if not self.default_model.strip():
             raise ValueError("DEFAULT_MODEL must not be empty")
-        for model in (self.decision_model, self.support_model):
+        if (
+            type(self.decision_min_confidence) not in (int, float)
+            or not math.isfinite(self.decision_min_confidence)
+            or not 0 <= self.decision_min_confidence <= 1
+        ):
+            raise ValueError("decision_min_confidence must be between 0 and 1")
+        if not self.decision_api_model:
+            raise ValueError("decision_api_model must not be empty")
+        for model in (self.decision_api_model, self.decision_model, self.support_model):
             if (
                 not isinstance(model, str)
                 or len(model) > self.model_max_chars

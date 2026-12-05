@@ -16,6 +16,7 @@ from ai_consultant_bot.ai_core.contracts import (
     Evidence,
     KnowledgeOutput,
 )
+from ai_consultant_bot.ai_core.query_planner import KnowledgeQueryPlanner
 from ai_consultant_bot.ai_core.routing import SUPPORT_PLAN, valid_decision
 from ai_consultant_bot.knowledge import KnowledgeDocument
 
@@ -118,8 +119,14 @@ class LocalKnowledgeRetriever:
 
 
 class KnowledgeSpecialist:
-    def __init__(self, retriever: KnowledgeRetriever | None = None) -> None:
+    def __init__(
+        self,
+        retriever: KnowledgeRetriever | None = None,
+        *,
+        planner: KnowledgeQueryPlanner | None = None,
+    ) -> None:
         self._retriever = retriever if retriever is not None else LocalKnowledgeRetriever()
+        self._planner = planner
 
     async def execute(self, request: AgentRequest) -> AgentResult:
         decision = request.routing_decision
@@ -127,7 +134,15 @@ class KnowledgeSpecialist:
             return AgentResult(
                 AgentStatus.FAILED, error=AgentError("ai_core", "missing_routing_decision")
             )
+        received = False
+        queries = decision.knowledge_queries
+        if self._planner is not None:
+            plan = await self._planner.plan(request)
+            queries, received = plan.queries, plan.completion_received
+        elif not queries:
+            queries = (request.message,)
         return AgentResult(
             AgentStatus.SUCCESS,
-            self._retriever.retrieve(decision.knowledge_queries, request.business.knowledge),
+            self._retriever.retrieve(queries, request.business.knowledge),
+            completion_received=received,
         )
