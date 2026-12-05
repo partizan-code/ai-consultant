@@ -65,7 +65,7 @@ from tests.decision_fixtures import (
     is_query_planner,
     planner_completion,
 )
-from tests.delivery_fixtures import DATE_QUERIES, DELIVERY_CASES, DELIVERY_DOCUMENTS
+from tests.delivery_fixtures import DATE_QUERIES, DELIVERY_CASES, DELIVERY_DOCUMENTS, TARIFF_REPLY
 
 DOCUMENTS = (
     KnowledgeDocument("company.md", "## О компании\nКомпания основана в 2004 году.\n"),
@@ -239,13 +239,15 @@ def test_mocked_delivery_workflow_distinguishes_retrieval_citations_and_reply(ca
     from ai_consultant_bot.ai_core.diagnostics import workflow_trace
     from ai_consultant_bot.ai_core.sandbox_diagnostics import sandbox_workflow_trace
 
-    captured, support_contexts, planner_contexts = [], [], []
+    captured, support_contexts, planner_contexts, calls = [], [], [], []
 
     def handler(request):
         body = json.loads(request.content)
         if is_decision(body):
+            calls.append("decision")
             return decision_completion()
         if is_query_planner(body):
+            calls.append("planner")
             context = json.loads(body["messages"][1]["content"])
             planner_contexts.append(context)
             if case.case_id == "K05":
@@ -253,6 +255,7 @@ def test_mocked_delivery_workflow_distinguishes_retrieval_citations_and_reply(ca
             # Mock output exercises transport, parsing and forwarding. It cannot
             # establish whether a live model will follow the planner instruction.
             return planner_completion(case.queries)
+        calls.append("support")
         context = json.loads(body["messages"][1]["content"])
         support_contexts.append(context)
         ids = [
@@ -272,7 +275,11 @@ def test_mocked_delivery_workflow_distinguishes_retrieval_citations_and_reply(ca
         dialogue = ModelDialogue(settings, knowledge=DELIVERY_DOCUMENTS)
         async with OpenRouterClient(settings, transport=httpx.MockTransport(handler)) as client:
             if case.case_id == "K05":
-                await dialogue.reply("Сколько стоит доставка дивана в Минск?", client)
+                # K05.1 precedes the short contextual question K05.2.
+                assert (
+                    await dialogue.reply("Сколько стоит доставка дивана в Минск?", client)
+                    == TARIFF_REPLY
+                )
             result = await dialogue.reply_result(
                 case.message, client, diagnostics_sink=captured.append
             )
@@ -296,12 +303,21 @@ def test_mocked_delivery_workflow_distinguishes_retrieval_citations_and_reply(ca
             assert "2500" not in result.text
             assert "Итог" in result.text or "итог" in result.text
         else:
+            payment = next(
+                item["text"]
+                for item in support_contexts[-1]["evidence"]
+                if item["text"].startswith("## Оплата\n")
+            )
+            assert "после уведомления\nо готовности до согласования отгрузки" in payment
+            assert "Доставка осуществляется после полной оплаты" in payment
             assert (
                 result.text.index("После уведомления о готовности")
                 < result.text.index("внесите остаток оплаты")
                 < result.text.index("затем согласуйте доставку и сборку со службой логистики")
             )
-            assert "Доставка осуществляется после полной оплаты по договору." in result.text
+            assert (
+                "Отгрузка и доставка осуществляются после полной оплаты по договору." in result.text
+            )
             assert "Конкретную дату подтвердит логистика." in result.text
             # Full payment qualifies delivery, without adding a date-agreement prerequisite.
             assert result.text.count("полной оплаты") == 1
@@ -329,9 +345,76 @@ def test_mocked_delivery_workflow_distinguishes_retrieval_citations_and_reply(ca
         assert all(set(item) == {"direction", "text"} for item in state["history"])
         assert "evidence_id" not in json.dumps(state)
         assert "knowledge_queries" not in json.dumps(state)
+        if case.case_id == "K05":
+            expected_history = [
+                {"direction": "incoming", "text": "Сколько стоит доставка дивана в Минск?"},
+                {"direction": "outgoing", "text": TARIFF_REPLY},
+                {"direction": "incoming", "text": case.message},
+            ]
+            assert support_contexts[-1]["history"] == expected_history
+            assert planner_contexts[-1]["history"][0] == expected_history[0]
+            assert planner_contexts[-1]["message"] == case.message
+            assert support_contexts[-1]["message"] == case.message
+            # The irrelevant price reaches Support; no retrieval exclusion or text filter
+            # is responsible for its absence in the synthetic reply.
+            assert any("2500 BYN" in item["text"] for item in support_contexts[-1]["evidence"])
+            assert state["history"] == [
+                *expected_history,
+                {"direction": "outgoing", "text": TARIFF_REPLY},
+            ]
+        assert calls == ["decision", "planner", "support"] * (2 if case.case_id == "K05" else 1)
 
     asyncio.run(run())
     assert planner_contexts[-1]["message"] == case.message
+
+
+def test_support_keeps_explicit_product_price_request_and_mocked_answer():
+    # Check the Support boundary directly; this does not change product routing
+    # or establish whether a live model correctly resolves the changed topic.
+    history = [
+        {"direction": "incoming", "text": "Сколько стоит доставка дивана в Минск?"},
+        {"direction": "outgoing", "text": TARIFF_REPLY},
+        {"direction": "incoming", "text": "А сколько стоит сам диван?"},
+    ]
+    request = build_legacy_request(
+        history=history,
+        lead=Lead(),
+        post={},
+        source_type="message",
+        model="chosen/model",
+        knowledge=DELIVERY_DOCUMENTS,
+    )
+    knowledge = search_knowledge("минимальный бюджет дивана", DELIVERY_DOCUMENTS)
+    price = next(
+        item
+        for item in knowledge.evidence
+        if item.text.startswith("## Минимальный бюджет дивана\n")
+    )
+    request = replace(
+        request,
+        previous_results=(StepResult(KNOWLEDGE, AgentResult(AgentStatus.SUCCESS, knowledge)),),
+    )
+    payloads = []
+    reply = "Диваны — от 2500 BYN."
+
+    def handler(http_request):
+        payloads.append(json.loads(http_request.content))
+        return completion(support_json([price.evidence_id], reply=reply))
+
+    async def run():
+        settings = Settings(openrouter_api_key="synthetic-key")
+        async with OpenRouterClient(settings, transport=httpx.MockTransport(handler)) as client:
+            result = await SupportSpecialist(settings, client).execute(request)
+        assert result.status is AgentStatus.SUCCESS
+        assert result.output == SupportOutput(reply, SupportKind.ANSWER, (price.evidence_id,))
+        assert result.completion_received
+
+    asyncio.run(run())
+    assert len(payloads) == 1
+    context = json.loads(payloads[0]["messages"][1]["content"])
+    assert context["message"] == history[-1]["text"]
+    assert context["history"] == history
+    assert any("2500 BYN" in item["text"] for item in context["evidence"])
 
 
 def test_support_prompt_preserves_semantic_rules_and_keeps_business_facts_in_evidence():
@@ -348,8 +431,17 @@ def test_support_prompt_preserves_semantic_rules_and_keeps_business_facts_in_evi
         "существенные факты из выбранных evidence",
         "Не пропускай важные условия",
         "Отсутствие точных данных для расчёта не означает отсутствия опубликованных условий",
+        "Короткие контекстные вопросы и отсылки разрешай по истории диалога",
+        "сохраняя предмет текущего разговора",
+        "Явно названный клиентом новый предмет имеет приоритет",
+        "не добавляй смежные коммерческие сведения без запроса клиента",
+        "Не превращай ответ в каталог связанных предложений",
+        "Уточняй предмет только при реальной неоднозначности",
         "сохраняй порядок действий из evidence",
+        "Точно называй, что и после чего согласуется",
+        "согласование доставки и сборки, согласование отгрузки и выполнение отгрузки и доставки",
         "Сохраняй связь каждого условия с тем действием",
+        "Если evidence требует полной оплаты по договору до отгрузки или доставки",
         "Не переноси условие полной оплаты до доставки или отгрузки на согласование даты",
         "Включай согласование доставки, сборки или монтажа",
         "Различай доставку, занос, сборку, погрузочно-разгрузочные и дополнительные работы",

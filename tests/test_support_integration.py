@@ -35,7 +35,7 @@ from tests.decision_fixtures import (
     is_query_planner,
     planner_completion,
 )
-from tests.delivery_fixtures import DELIVERY_CASES, DELIVERY_DOCUMENTS
+from tests.delivery_fixtures import DELIVERY_CASES, DELIVERY_DOCUMENTS, TARIFF_REPLY
 
 HEADERS = {"Authorization": "Bearer synthetic-admin"}
 
@@ -67,7 +67,7 @@ def test_admin_delivery_diagnostics_do_not_enter_sqlite_history_or_logs(tmp_path
     settings.knowledge_base_path.mkdir()
     for document in DELIVERY_DOCUMENTS:
         (settings.knowledge_base_path / document.source).write_text(document.text, encoding="utf-8")
-    records, retrieval_payloads = [], []
+    records, retrieval_payloads, support_contexts = [], [], []
 
     def handler(request):
         body = json.loads(request.content)
@@ -76,6 +76,7 @@ def test_admin_delivery_diagnostics_do_not_enter_sqlite_history_or_logs(tmp_path
         if is_query_planner(body):
             return planner_completion(case.queries)
         context = json.loads(body["messages"][1]["content"])
+        support_contexts.append(context)
         retrieval_payloads.append(context["evidence"])
         return completion(
             {
@@ -107,6 +108,8 @@ def test_admin_delivery_diagnostics_do_not_enter_sqlite_history_or_logs(tmp_path
                         headers=HEADERS,
                         json={"text": "Сколько стоит доставка дивана в Минск?", "state": state},
                     )
+                    assert previous.status_code == 200
+                    assert previous.json()["reply"] == TARIFF_REPLY
                     state = previous.json()["state"]
                 response = await client.post(
                     "/admin/test-chat/reply",
@@ -134,6 +137,16 @@ def test_admin_delivery_diagnostics_do_not_enter_sqlite_history_or_logs(tmp_path
                 assert "knowledge_support" not in json.dumps(data["state"])
                 assert "evidence_id" not in json.dumps(data["state"])
                 assert all(set(item) == {"direction", "text"} for item in data["state"]["history"])
+                if case.case_id == "K05":
+                    # The browser returns the previous state; Support receives both
+                    # turns unchanged, including the subject of the short follow-up.
+                    assert support_contexts[-1]["history"] == [
+                        *state["history"],
+                        {"direction": "incoming", "text": case.message},
+                    ]
+                    assert len(support_contexts) == 2
+                    assert len(state["history"]) == 2
+                    assert any("2500 BYN" in item["text"] for item in retrieval_payloads[-1])
             with open_database(settings.database_path, timeout=1) as db:
                 dump = " ".join(db.iterdump())
                 for query in case.queries:
