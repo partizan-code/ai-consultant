@@ -12,6 +12,7 @@ from streamlit.delta_generator import DeltaGenerator
 
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.panel_client import PanelError, admin_request
+from ai_consultant_bot.phones import format_phone
 from ai_consultant_bot.storage import Lead
 
 TEST_CHAT_ID = "test"
@@ -130,7 +131,8 @@ def show_test_chat(
         for key, label in lead_labels.items():
             with st.container(gap=2):
                 st.caption(label)
-                st.text(state["lead"][key] or "—")
+                value = state["lead"][key]
+                st.text((format_phone(value) if key == "phone" else value) or "—")
     with st.container(border=False, key="conversation_window"):
         with st.container(horizontal=True, vertical_alignment="center", key="conversation_header"):
             st.subheader("Тестовый чат")

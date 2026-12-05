@@ -27,6 +27,7 @@ from ai_consultant_bot.ai_core.support import (
 from ai_consultant_bot.config import Settings, load_settings
 from ai_consultant_bot.model_sandbox_panel import TEST_CHAT_ID, show_agent_work, show_test_chat
 from ai_consultant_bot.panel_client import PanelError, admin_request
+from ai_consultant_bot.phones import format_phone
 
 LEAD_LABELS = {
     "name": "Имя",
@@ -348,7 +349,8 @@ def show_chat_data(settings: Settings, chat_id: int, client_card: DeltaGenerator
         for key, label in LEAD_LABELS.items():
             with st.container(gap=2):
                 st.caption(label)
-                st.text(detail["lead"][key] or "—")
+                value = detail["lead"][key]
+                st.text((format_phone(value) if key == "phone" else value) or "—")
     paused = bool(detail["chat"]["paused"])
     # Backend state wins after manual replies, timer updates, and failed changes.
     st.session_state[f"bot_active_{chat_id}"] = not paused

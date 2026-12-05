@@ -47,6 +47,68 @@ def test_missing_explicit_model_file_or_key_fails_closed(tmp_path) -> None:
         load_model_settings(path)
 
 
+def test_phone_normalization_rejection_and_retraction_in_test_workflow():
+    settings = Settings(openrouter_api_key="synthetic-key")
+    dialogue = ModelDialogue(settings, knowledge=())
+    replies = iter(
+        [
+            {"phone": "29 491 19 11", "name": "Анна"},
+            {"phone": "+375 (29) 491-19-11"},
+            {"phone": "123", "city": "Минск"},
+            {"phone": "+375294911911 доб. 123"},
+            {"phone": {"clear": "Удалите мой телефон"}},
+        ]
+    )
+    records = []
+    sink = logger.add(lambda message: records.append(message.record))
+
+    def handler(request):
+        body = json.loads(request.content)
+        if is_decision(body):
+            return decision_completion(workflow="legacy_consultation")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {"reply": "Телефон сохранён!", "lead": next(replies)}
+                            )
+                        },
+                    }
+                ]
+            },
+        )
+
+    async def run():
+        async with OpenRouterClient(settings, transport=httpx.MockTransport(handler)) as client:
+            await dialogue.reply("Анна, телефон 29 491 19 11", client)
+            assert dialogue.lead.phone == "+375294911911"
+            await dialogue.reply("Повторяю +375 (29) 491-19-11", client)
+            assert dialogue.lead.phone == "+375294911911"
+            reply = await dialogue.reply("Минск, другой телефон 123", client)
+            assert reply == "Укажите полный номер с кодом страны, пожалуйста."
+            assert dialogue.lead == model_sandbox.Lead(
+                name="Анна", city="Минск", phone="+375294911911"
+            )
+            reply = await dialogue.reply("+375294911911 доб. 123", client)
+            assert reply == "Укажите основной номер без добавочного, пожалуйста."
+            assert dialogue.lead.phone == "+375294911911"
+            assert dialogue.state()["lead"]["phone"] == "+375294911911"
+            await dialogue.reply("Удалите мой телефон", client)
+            assert dialogue.lead == model_sandbox.Lead(name="Анна", city="Минск")
+
+    try:
+        asyncio.run(run())
+    finally:
+        logger.remove(sink)
+    assert "+375294911911" not in str(records)
+    assert "29 491 19 11" not in str(records)
+    assert dialogue.history[0]["text"] == "Анна, телефон 29 491 19 11"
+
+
 def test_dialogue_updates_and_clears_lead_without_database_or_umnico(tmp_path: Path) -> None:
     path = tmp_path / "model.env"
     path.write_text("OPENROUTER_API_KEY=synthetic-key\n", encoding="utf-8")

@@ -120,6 +120,32 @@ def test_paused_incoming_and_pause_never_generate(settings: Settings, source: st
     assert not rows(settings, "leads") and not rows(settings, "outgoing_attempts")
 
 
+@pytest.mark.parametrize(
+    "phone,expected,reply",
+    [
+        ("29 491 19 11", "+375294911911", "Спасибо!"),
+        ("+44 20 8366 1177", "+442083661177", "Спасибо!"),
+        ("123", None, "Укажите полный номер с кодом страны, пожалуйста."),
+        ("+375294911911 доб. 123", None, "Укажите основной номер без добавочного, пожалуйста."),
+    ],
+)
+def test_production_queue_uses_same_phone_rules(settings, phone, expected, reply):
+    activate(settings)
+    ingest_event(settings, event(text=f"Анна, Минск, телефон {phone}"))
+
+    def handler(request):
+        if request.url.host == "openrouter.ai":
+            return completion("Спасибо!", name="Анна", city="Минск", phone=phone)
+        assert json.loads(request.content)["message"]["text"] == reply
+        return httpx.Response(200, json=[{"messageId": "sent-phone-test"}])
+
+    assert asyncio.run(process(settings, handler))
+    lead = rows(settings, "leads")[0]
+    assert lead["name"] == "Анна" and lead["city"] == "Минск"
+    assert lead["phone"] == expected
+    assert rows(settings, "outgoing_attempts")[0]["text"] == reply
+
+
 @pytest.mark.parametrize("change", ["incoming", "activate", "manual"])
 def test_requested_suggestion_rejects_changed_conversation(settings: Settings, change: str) -> None:
     ingest_event(settings, event())

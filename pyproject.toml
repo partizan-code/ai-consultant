@@ -8,6 +8,7 @@ dependencies = [
     "fastapi>=0.115,<1",
     "httpx>=0.28,<0.29",
     "loguru>=0.7.3,<0.8",
+    "phonenumbers>=9.0.45",
     "python-dotenv>=1.1,<2",
     "streamlit>=1.45,<2",
     "uvicorn>=0.34,<1",

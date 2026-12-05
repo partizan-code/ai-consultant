@@ -1,15 +1,19 @@
 """Persistence contracts on temporary databases, without services or credentials."""
 
+import json
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from ai_consultant_bot.config import Settings
+from ai_consultant_bot.consultation import parse_consultation
+from ai_consultant_bot.phones import format_phone
 from ai_consultant_bot.storage import (
     ChatKey,
     Lead,
     get_conversation_lead,
+    get_lead,
     get_setting,
     initialize_database,
     open_database,
@@ -70,6 +74,63 @@ def test_partial_lead_updates_preserve_known_fields(tmp_path: Path) -> None:
         assert lead["furniture_type"] == "диван"
         assert lead["city"] == "Минск"
         assert lead["phone"] is None
+
+
+def test_phone_updates_normalize_preserve_reject_and_retract(tmp_path: Path) -> None:
+    settings = Settings(database_path=tmp_path / "phones.sqlite3")
+    with open_database(settings.database_path, timeout=1) as connection:
+        initialize_database(connection, settings)
+        with connection:
+            chat_id = save_chat(connection, ChatKey("a", "l", "i", "message", "s", "umnico"))
+        history = []
+        for raw in ("29 491 19 11", "+375 (29) 491-19-11", "123", "+375294911911 доб. 123"):
+            history.append({"direction": "incoming", "text": f"Анна, Минск, телефон {raw}"})
+            result = parse_consultation(
+                json.dumps(
+                    {"reply": "Спасибо!", "lead": {"phone": raw, "name": "Анна", "city": "Минск"}}
+                ),
+                history,
+                settings,
+                known_lead=get_lead(connection, chat_id),
+            )
+            with connection:
+                save_lead(connection, chat_id, result.lead, cleared_fields=result.cleared_fields)
+            lead = get_lead(connection, chat_id)
+            assert lead == Lead(name="Анна", city="Минск", phone="+375294911911")
+            assert format_phone(lead.phone) == "+375 29 491-19-11"
+            assert get_lead(connection, chat_id) == lead
+
+        result = parse_consultation(
+            json.dumps({"reply": "Хорошо.", "lead": {"phone": {"clear": "Удалите мой телефон"}}}),
+            [{"direction": "incoming", "text": "Удалите мой телефон"}],
+            settings,
+            known_lead=lead,
+        )
+        with connection:
+            save_lead(connection, chat_id, result.lead, cleared_fields=result.cleared_fields)
+        assert get_lead(connection, chat_id) == Lead(name="Анна", city="Минск")
+
+
+def test_rejected_phone_does_not_create_contact_and_legacy_display_does_not_write(tmp_path):
+    with open_database(tmp_path / "phones.sqlite3", timeout=1) as connection:
+        initialize_database(connection, Settings())
+        with connection:
+            chat_id = save_chat(connection, ChatKey("a", "l", "i", "message", "s", "umnico"))
+            result = parse_consultation(
+                json.dumps({"reply": "Номер принят!", "lead": {"phone": "123", "name": "Анна"}}),
+                [{"direction": "incoming", "text": "Анна, телефон 123"}],
+                Settings(),
+            )
+            save_lead(connection, chat_id, result.lead)
+        assert get_lead(connection, chat_id) == Lead(name="Анна")
+        # Simulate an existing legacy row; display must neither migrate it nor crash.
+        with connection:
+            connection.execute(
+                "UPDATE leads SET phone = 'старое значение' WHERE chat_id = ?", (chat_id,)
+            )
+        before = dict(connection.execute("SELECT * FROM leads").fetchone())
+        assert format_phone(get_lead(connection, chat_id).phone) == "старое значение"
+        assert dict(connection.execute("SELECT * FROM leads").fetchone()) == before
 
 
 def test_transaction_rollback(tmp_path: Path) -> None:

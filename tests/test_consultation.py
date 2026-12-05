@@ -355,3 +355,91 @@ def test_overlapping_dimension_quotes_are_not_discarded_as_duplicates() -> None:
     raw = json.dumps({"reply": "Хорошо.", "lead": {"dimensions": {"append": ["60 см"]}}})
     result = parse_consultation(raw, history, Settings(), known_lead=Lead(dimensions="160 см"))
     assert result.lead.dimensions == "160 см; 60 см"
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("29 491 19 11", "+375294911911"),
+        ("+375 (29) 491-19-11", "+375294911911"),
+        ("+44 20 8366 1177", "+442083661177"),
+    ],
+)
+def test_confirmed_phone_is_normalized_without_changing_history(raw, expected):
+    history = [{"direction": "incoming", "text": "Мой телефон: " + raw}]
+    before = [dict(item) for item in history]
+    result = parse_consultation(
+        json.dumps({"reply": "Спасибо!", "lead": {"phone": raw}}), history, Settings()
+    )
+    assert result.lead.phone == expected
+    assert result.reply == "Спасибо!"
+    assert result.cleared_fields == ()
+    assert history == before
+
+
+@pytest.mark.parametrize("phone", ["123", "000000000", "+999123456789", "нет телефона"])
+def test_invalid_phone_preserves_other_updates_and_never_confirms_acceptance(phone):
+    result = parse_consultation(
+        json.dumps(
+            {
+                "reply": "Телефон сохранён!",
+                "lead": {"phone": phone, "name": "Анна", "city": "Минск"},
+            }
+        ),
+        [{"direction": "incoming", "text": f"Анна, Минск, телефон {phone}"}],
+        Settings(),
+        known_lead=Lead(phone="+375294911911"),
+    )
+    assert result.lead == Lead(name="Анна", city="Минск")
+    assert result.cleared_fields == ()
+    assert result.reply == "Укажите полный номер с кодом страны, пожалуйста."
+
+
+@pytest.mark.parametrize(
+    "quote", ["+375294911911 доб. 123", "+375294911911", "телефон +375294911911"]
+)
+def test_extension_does_not_enter_lead_even_if_model_quotes_only_main_number(quote):
+    result = parse_consultation(
+        json.dumps({"reply": "Номер принят!", "lead": {"phone": quote, "name": "Анна"}}),
+        [{"direction": "incoming", "text": "Анна, телефон +375294911911 доб. 123"}],
+        Settings(),
+    )
+    assert result.lead == Lead(name="Анна")
+    assert result.reply == "Укажите основной номер без добавочного, пожалуйста."
+
+
+def test_later_main_number_without_extension_can_be_confirmed():
+    result = parse_consultation(
+        json.dumps({"reply": "Спасибо!", "lead": {"phone": "+375294911911"}}),
+        [
+            {"direction": "incoming", "text": "+375294911911 доб. 123"},
+            {"direction": "incoming", "text": "Основной номер +375294911911"},
+        ],
+        Settings(),
+    )
+    assert result.lead.phone == "+375294911911"
+
+
+@pytest.mark.parametrize("direction", ["incoming", "outgoing"])
+def test_phone_evidence_must_match_customer_input_before_normalization(direction):
+    # Normalized model output cannot prove a differently formatted quote; outgoing
+    # messages, knowledge, and known_lead also cannot establish a new contact.
+    history = [{"direction": direction, "text": "+375 (29) 491-19-11"}]
+    with pytest.raises(APIError, match="invalid_consultation_response"):
+        parse_consultation(
+            json.dumps({"reply": "Спасибо!", "lead": {"phone": "+375294911911"}}),
+            history,
+            Settings(),
+            known_lead=Lead(phone="+375294911911"),
+        )
+
+
+def test_valid_phone_from_outgoing_message_is_rejected_without_exposing_it():
+    phone = "+375294911911"
+    with pytest.raises(APIError) as error:
+        parse_consultation(
+            json.dumps({"reply": "Спасибо!", "lead": {"phone": phone}}),
+            [{"direction": "outgoing", "text": phone}],
+            Settings(),
+        )
+    assert phone not in str(error.value)

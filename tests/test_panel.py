@@ -34,6 +34,7 @@ def backend(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         lose_send_response=False,
         status={"calls": [], "last_error": None, "jobs": {}, "worker_enabled": False},
         messages=[],
+        phone=None,
         chats=[
             {
                 "id": 1,
@@ -97,7 +98,7 @@ def backend(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
                     ),
                 },
                 "lead": {
-                    key: None
+                    key: state.phone if key == "phone" else None
                     for key in (
                         "name",
                         "phone",
@@ -155,6 +156,30 @@ def panel(*, page_size: int = 50) -> AppTest:
 
 def button(app: AppTest, label: str):
     return next(item for item in app.button if item.label == label)
+
+
+@pytest.mark.parametrize("test_chat", [False, True])
+@pytest.mark.parametrize(
+    "phone,display",
+    [("+375294911911", "+375 29 491-19-11"), ("старый номер", "старый номер")],
+)
+def test_phone_card_formats_without_modifying_contact_or_calling_backend(
+    backend, test_chat, phone, display
+):
+    backend.phone = phone
+    app = panel()
+    if test_chat:
+        app.button(key="test_chat_tab").click().run()
+        app.session_state["test_chat_state"]["lead"]["phone"] = phone
+        app.run()
+    assert not app.exception
+    texts = [item.value for item in app.text]
+    assert display in texts
+    assert not any("оператор" in value.casefold() for value in texts)
+    assert backend.phone == phone
+    if test_chat:
+        assert app.session_state["test_chat_state"]["lead"]["phone"] == phone
+    assert all(method == "GET" for method, _, _ in backend.calls)
 
 
 def test_pinned_test_chat_is_available_without_customer_chats(backend: SimpleNamespace) -> None:
