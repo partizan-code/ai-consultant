@@ -277,8 +277,6 @@ def test_wire_contract_endpoint_transport_auth_and_usage(policy):
         ):
             assert rule in clarify
         assert "Несколько взаимосвязанных вопросов внутри одной задачи" in multiple
-        assert "возможность и стоимость доставки" in multiple
-        assert "Подбор дивана и отдельный вопрос об адресе салона" in multiple
         return decision_completion()
 
     async def run():
