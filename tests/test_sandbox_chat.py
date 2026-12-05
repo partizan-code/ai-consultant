@@ -9,6 +9,7 @@ import pytest
 from loguru import logger
 
 from ai_consultant_bot.ai_core.responses import ResponseComposer
+from ai_consultant_bot.ai_core.text_workflow import AMBIGUOUS_LEGACY_INSTRUCTION
 from ai_consultant_bot.config import Settings, load_settings
 from ai_consultant_bot.model_sandbox_panel import empty_test_state
 from ai_consultant_bot.storage import open_database
@@ -71,6 +72,7 @@ def test_production_test_chat_uses_selected_model_and_loaded_knowledge_without_c
         assert request.url.host == "openrouter.ai", "Test chat must never call Umnico"
         assert request.headers["Authorization"] == "Bearer synthetic-production-key"
         prompts.append(json.loads(request.content))
+        assert prompts[-1]["messages"][0]["content"].endswith(AMBIGUOUS_LEGACY_INSTRUCTION)
         return completion("Чем помочь?", {"city": "Минск"})
 
     app = create_app(settings, transport=httpx.MockTransport(handler))
@@ -358,7 +360,15 @@ def test_test_chat_trace_is_request_local_and_does_not_expose_payloads(
             with open_database(settings.database_path, timeout=1) as db:
                 for table in ("chats", "messages", "leads", "jobs", "api_calls"):
                     assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
-                assert "query_planner_status" not in " ".join(db.iterdump())
+                persisted = " ".join(db.iterdump())
+                for field in (
+                    "query_planner_status",
+                    "routing_reasons",
+                    "needs_clarification_noul",
+                    "multiple_intents_noul",
+                    "ambiguous_probability",
+                ):
+                    assert field not in persisted
 
     sink = logger.add(lambda message: records.append(message.record))
     try:

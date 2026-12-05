@@ -52,6 +52,17 @@ class RequestMetadata:
     source_type: str = "message"
 
 
+class RoutingReason(StrEnum):
+    KNOWLEDGE_SUPPORT_ELIGIBLE = "knowledge_support_eligible"
+    INTENT_REQUIRES_LEGACY = "intent_requires_legacy"
+    NEEDS_CLARIFICATION = "needs_clarification"
+    MULTIPLE_INTENTS = "multiple_intents"
+    CONFIDENCE_UNAVAILABLE = "confidence_unavailable"
+    CONFIDENCE_BELOW_THRESHOLD = "confidence_below_threshold"
+    AMBIGUOUS_PROBABILITY_HIGH = "ambiguous_probability_high"
+    DECISION_ERROR = "decision_error"
+
+
 @dataclass(frozen=True)
 class RoutingDecision:
     intent: Literal["company_information", "service", "sales", "product", "mixed", "ambiguous"]
@@ -69,6 +80,7 @@ class RoutingDecision:
         "clarification_required",
         "decision_error",
     ]
+    routing_reasons: tuple[RoutingReason, ...] = ()
 
 
 @dataclass(frozen=True)

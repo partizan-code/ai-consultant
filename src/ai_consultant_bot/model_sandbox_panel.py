@@ -51,13 +51,21 @@ def show_agent_work(trace: dict | None) -> None:
                 ("model", "Decision Model"),
                 ("provider", "Provider"),
                 ("confidence", "Confidence"),
+                ("needs_clarification_noul", "Noul: необходимость уточнения"),
+                ("multiple_intents_noul", "Noul: несколько намерений"),
+                ("ambiguous_probability", "Probability: ambiguous"),
                 ("intent", "Intent"),
                 ("workflow", "Workflow"),
+                ("reason_code", "Код намерения"),
+                ("error_code", "Ошибка Decision"),
                 ("cost", "Стоимость OpenRouter (credits)"),
                 ("input_tokens", "Входные токены"),
+                ("output_tokens", "Выходные токены"),
             ):
                 if decision.get(key) is not None:
                     st.text(f"{label}: {decision[key]}")
+            if decision.get("routing_reasons"):
+                st.text("Причина маршрутизации: " + ", ".join(decision["routing_reasons"]))
         for index, step in enumerate(trace["steps"], start=1):
             label = AGENT_STAGE_LABELS.get(step["stage"], step["stage"])
             status = AGENT_STATUS_LABELS.get(step["status"], step["status"])

@@ -3,12 +3,42 @@
 from collections.abc import Sequence
 
 from ai_consultant_bot.ai_core.contracts import (
+    DecisionResult,
     KnowledgeOutput,
     LegacyConsultationOutput,
     OrchestrationResult,
     SupportOutput,
 )
+from ai_consultant_bot.decisions import ChoiceAnswer, NoulAnswer
 from ai_consultant_bot.knowledge import KnowledgeDocument
+
+
+def _decision_trace(routing: DecisionResult) -> dict:
+    response = routing.response
+    answers = response.answers if response else {}
+    primary = answers.get("primary_intent")
+    clarify = answers.get("needs_clarification")
+    multiple = answers.get("multiple_intents")
+    return {
+        "model": response.model if response else None,
+        "provider": response.provider if response else None,
+        "confidence": routing.confidence,
+        "needs_clarification_noul": clarify.noul if isinstance(clarify, NoulAnswer) else None,
+        "multiple_intents_noul": multiple.noul if isinstance(multiple, NoulAnswer) else None,
+        "ambiguous_probability": (
+            primary.probabilities.get("ambiguous")
+            if isinstance(primary, ChoiceAnswer) and primary.probabilities is not None
+            else None
+        ),
+        "intent": routing.decision.intent,
+        "workflow": routing.decision.workflow_id,
+        "reason_code": routing.decision.reason_code,
+        "routing_reasons": [reason.value for reason in routing.decision.routing_reasons],
+        "error_code": routing.error_code,
+        "cost": response.usage.cost if response else None,
+        "input_tokens": response.usage.input_tokens if response else None,
+        "output_tokens": response.usage.output_tokens if response else None,
+    }
 
 
 def workflow_trace(result: OrchestrationResult, knowledge: Sequence[KnowledgeDocument]) -> dict:
@@ -20,24 +50,7 @@ def workflow_trace(result: OrchestrationResult, knowledge: Sequence[KnowledgeDoc
         "request_id": result.request_id,
         "workflow_id": result.agent_id,
         "status": result.steps[-1].result.status.value,
-        "decision": (
-            {
-                "model": result.routing.response.model if result.routing.response else None,
-                "provider": result.routing.response.provider if result.routing.response else None,
-                "confidence": result.routing.confidence,
-                "intent": result.routing.decision.intent,
-                "workflow": result.routing.decision.workflow_id,
-                "cost": result.routing.response.usage.cost if result.routing.response else None,
-                "input_tokens": result.routing.response.usage.input_tokens
-                if result.routing.response
-                else None,
-                "output_tokens": result.routing.response.usage.output_tokens
-                if result.routing.response
-                else None,
-            }
-            if result.routing
-            else None
-        ),
+        "decision": _decision_trace(result.routing) if result.routing else None,
         "steps": [
             *(
                 [

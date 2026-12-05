@@ -14,6 +14,15 @@ from ai_consultant_bot.knowledge import KnowledgeDocument
 from ai_consultant_bot.storage import Lead
 
 
+def test_optional_system_extension_preserves_default_prompt_and_untrusted_payload() -> None:
+    kwargs = dict(history=[], lead=Lead(), post={}, source_type="message", knowledge=[])
+    original = build_prompt(**kwargs)
+    assert build_prompt(**kwargs, system_prompt_extension="") == original
+    extended = build_prompt(**kwargs, system_prompt_extension="Trusted workflow instruction")
+    assert extended[0]["content"] == original[0]["content"] + "\n\nTrusted workflow instruction"
+    assert extended[1:] == original[1:]
+
+
 @pytest.mark.parametrize(
     "data",
     [

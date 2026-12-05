@@ -131,6 +131,7 @@ def build_prompt(
     dialogue_state: dict[str, bool] | None = None,
     reply_max_chars: int = 450,
     lead_field_max_chars: int = 300,
+    system_prompt_extension: str = "",
 ) -> list[ChatMessage]:
     payload = {
         "history": history,
@@ -144,7 +145,8 @@ def build_prompt(
             "role": "system",
             "content": SYSTEM_PROMPT.replace("__REPLY_MAX_CHARS__", str(reply_max_chars)).replace(
                 "__LEAD_FIELD_MAX_CHARS__", str(lead_field_max_chars)
-            ),
+            )
+            + ("\n\n" + system_prompt_extension if system_prompt_extension else ""),
         },
         # Keep the entire business KB before changing conversation data so providers
         # with automatic prefix caching can reuse the same instructions and knowledge.

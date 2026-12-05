@@ -5,7 +5,76 @@
 Актуально на 5 декабря 2026 года. Основные возможности первой версии реализованы.
 Этот документ содержит текущую сводку готовности и границы проверки.
 
-## Текущий этап: Jev через OpenRouter Decisions API
+## Текущий этап: причины маршрутизации и неоднозначные обращения Legacy
+
+Разработка завершена локально 5 декабря 2026 года в `main`, исходный HEAD —
+`35705a18cd5975242488673a07a5ea794c7c0dc3`. Дерево до разработки было чистым.
+Staging, commit, push, fetch и обращения к GitHub в этой задаче не выполнялись;
+изменения ожидают отдельного решения владельца о публикации.
+
+В `RoutingDecision` добавлен типизированный кортеж `routing_reasons`.
+`apply_decision_thresholds()` собирает все сработавшие ограничения и на их основе
+выбирает Workflow; UI и diagnostics не повторяют условия. Высокий confidence
+не отменяет ограничения Noul, probability ambiguous и типа Intent. Пороги 0.80/0.5,
+формула confidence, Decision Policy и транспорт Jev сохранены.
+`workflow_trace()` и «Работа агентов» показывают оба Noul, probability ambiguous,
+reason_code, все причины выбора Workflow и безопасный error_code. Отсутствие значения
+не подменяется нулём. Показатели не записываются в SQLite, историю или логи.
+
+Только фабрика тестового Workflow включает дополнительную инструкцию Legacy для
+`intent=ambiguous`: разрешить предмет по текущему сообщению и истории; при нехватке
+контекста уточнить его до цен и продажной квалификации. Known Lead и knowledge
+не дают права самостоятельно выбрать предмет. При понятной отсылке разговор
+продолжается без повторного уточнения. Общий `SYSTEM_PROMPT`, production factory
+и `LegacyAgentRouter` сравнены с исходным HEAD и не изменены. README, processing,
+OpenRouter transport, Decisions contracts, Planner, Support и схема SQLite не менялись.
+
+### Результаты автономных проверок
+
+| Проверка на Windows, Python 3.13.18 | Результат |
+| --- | --- |
+| Целевые Decision, diagnostics/AppTest, Legacy, consultation, AI Core, Workflow, CLI, sandbox chat, Support integration и панель | `442 passed in 72.22s` |
+| Полный `mise run test` после функциональных изменений | `824 passed in 104.93s`, без предупреждений |
+| `mise run lint` | `All checks passed!` |
+| `mise run format-check` | `91 files already formatted` |
+| Сравнение AST SYSTEM_PROMPT, production factory и LegacyAgentRouter с HEAD | Без изменений |
+| Структура Markdown, локальные ссылки и заголовки трёх затронутых документов | 54 ссылки, успешно |
+| `git diff --check` | Успешно |
+
+Добавлены 30 регрессионных сценариев. Проверены успешный допуск, отдельные пороги,
+все ограничения одновременно, отсутствующие probabilities/confidence, ошибки и
+refusal, совпадение причин с фактически исполненными шагами и отображение в AppTest.
+Проверены prompt и передача контекста T15 с пустой историей, продолжений о БРУНО
+и доставке, другого неоднозначного вопроса и смены предмета в текущем сообщении.
+Синтетические ответы проходят parser/Composer/Validator; Lead и признаки диалога
+сохраняются, неподтверждённый Lead и некорректный результат отклоняются, ошибки
+не изменяют состояние, completion_received сохраняется. Административный маршрут
+также проверяет наличие инструкции; production и обычный Legacy её не получают.
+
+Использованы MockTransport, ASGI, синтетические настройки, временные SQLite и
+Streamlit AppTest. Запуск через существующие mise/uv/.venv, без синхронизации и
+установки зависимостей: uv offline/--no-sync, отдельные temp/cache, без bytecode
+и pytest cacheprovider, с отключёнными hooks и пустыми system/global configs mise.
+Рабочие .env, базы, Production/VPS и реальные внешние API не использовались.
+
+Изменённые файлы (относительно корня):
+
+- `src/ai_consultant_bot/ai_core/`: `contracts.py`, `decision.py`, `diagnostics.py`,
+  `legacy.py`, `routing.py`, `text_workflow.py`.
+- `src/ai_consultant_bot/`: `consultation.py`, `model_sandbox_panel.py`.
+- `tests/`: новые `test_decision_diagnostics.py`, `test_legacy_ambiguous.py`,
+  дополнены `test_consultation.py`, `test_sandbox_chat.py`.
+- `docs/`: `ARCHITECTURE.md`, `ADMIN_PANEL.md`, `IMPLEMENTATION_PROGRESS.md`.
+
+Ограничение: mocks подтверждают сформированный prompt и интеграцию, но ответы
+модели заданы синтетически. Реальное устранение предположения о диване в T15 и
+разрешение контекстных продолжений требуют ручной приёмки. T20 разделён на
+T20-A (изготовление) и T20-B (доставка готового дивана); формулировки и критерии
+сохранены в [инструкции панели](ADMIN_PANEL.md#закреплённый-тестовый-чат).
+Decision Policy по одному результату T20 не менялась. Браузерная визуальная
+проверка и проверки macOS/Linux не выполнялись.
+
+## Предыдущий опубликованный этап: Jev через OpenRouter Decisions API
 
 Миграция Decision Layer на Jev и финализация confidence/Planner Diagnostics
 завершены и опубликованы в `main`. Фактический HEAD GitHub, проверенный

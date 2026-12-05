@@ -59,9 +59,16 @@ def build_legacy_request(
 
 
 class LegacyConsultationAgent:
-    def __init__(self, settings: Settings, client: OpenRouterClient) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        client: OpenRouterClient,
+        *,
+        ambiguous_system_instruction: str = "",
+    ) -> None:
         self._settings = settings
         self._client = client
+        self._ambiguous_system_instruction = ambiguous_system_instruction
 
     async def execute(self, request: AgentRequest) -> AgentResult:
         history = [{"direction": item.direction, "text": item.text} for item in request.history]
@@ -79,6 +86,12 @@ class LegacyConsultationAgent:
                     },
                     reply_max_chars=self._settings.consultation_reply_max_chars,
                     lead_field_max_chars=self._settings.lead_field_max_chars,
+                    system_prompt_extension=(
+                        self._ambiguous_system_instruction
+                        if request.routing_decision is not None
+                        and request.routing_decision.intent == "ambiguous"
+                        else ""
+                    ),
                 ),
                 model=request.metadata.model,
             )

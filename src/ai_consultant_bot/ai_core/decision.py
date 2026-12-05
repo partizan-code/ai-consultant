@@ -13,6 +13,7 @@ from ai_consultant_bot.ai_core.contracts import (
     DecisionResult,
     HistoryMessage,
     RoutingDecision,
+    RoutingReason,
 )
 from ai_consultant_bot.ai_core.responses import OrchestrationError
 from ai_consultant_bot.ai_core.routing import LEGACY_CONSULTATION, valid_decision
@@ -138,6 +139,17 @@ def build_decisions_request(request: AgentRequest, model: str, policy: str) -> D
     )
 
 
+def _decision_error() -> RoutingDecision:
+    return RoutingDecision(
+        "ambiguous",
+        LEGACY_CONSULTATION,
+        (),
+        True,
+        "decision_error",
+        (RoutingReason.DECISION_ERROR,),
+    )
+
+
 def apply_decision_thresholds(
     response: DecisionsResponse, minimum: float
 ) -> tuple[RoutingDecision, float | None]:
@@ -150,20 +162,28 @@ def apply_decision_thresholds(
         or not isinstance(clarify, NoulAnswer)
         or not isinstance(multiple, NoulAnswer)
     ):
-        return RoutingDecision("ambiguous", LEGACY_CONSULTATION, (), True, "decision_error"), None
+        return _decision_error(), None
     confidence = choice_confidence(primary, response.model)
     needs_clarification = clarify.noul >= NOUL_POSITIVE_THRESHOLD
-    unsafe = (
-        needs_clarification
-        or multiple.noul >= NOUL_POSITIVE_THRESHOLD
-        or confidence is None
-        or confidence < minimum
-        or (
-            primary.probabilities is not None
-            and primary.probabilities["ambiguous"] >= NOUL_POSITIVE_THRESHOLD
-        )
-    )
-    support = primary.choice in ("company_information", "service") and not unsafe
+    routing_reasons = []
+    if primary.choice not in ("company_information", "service"):
+        routing_reasons.append(RoutingReason.INTENT_REQUIRES_LEGACY)
+    if needs_clarification:
+        routing_reasons.append(RoutingReason.NEEDS_CLARIFICATION)
+    if multiple.noul >= NOUL_POSITIVE_THRESHOLD:
+        routing_reasons.append(RoutingReason.MULTIPLE_INTENTS)
+    if confidence is None:
+        routing_reasons.append(RoutingReason.CONFIDENCE_UNAVAILABLE)
+    elif confidence < minimum:
+        routing_reasons.append(RoutingReason.CONFIDENCE_BELOW_THRESHOLD)
+    if (
+        primary.probabilities is not None
+        and primary.probabilities["ambiguous"] >= NOUL_POSITIVE_THRESHOLD
+    ):
+        routing_reasons.append(RoutingReason.AMBIGUOUS_PROBABILITY_HIGH)
+    support = not routing_reasons
+    if support:
+        routing_reasons.append(RoutingReason.KNOWLEDGE_SUPPORT_ELIGIBLE)
     reasons = {
         "company_information": "information_question",
         "service": "service_question",
@@ -178,6 +198,7 @@ def apply_decision_thresholds(
         (),
         needs_clarification,
         "clarification_required" if needs_clarification else reasons[primary.choice],
+        tuple(routing_reasons),
     )
     if not valid_decision(decision):
         raise ValueError("Invalid internal routing decision")
@@ -241,7 +262,7 @@ class DecisionRouter:
                 "ai_core", "decision_internal_error", completion_received=received
             ) from None
         if error_code:
-            decision = RoutingDecision("ambiguous", LEGACY_CONSULTATION, (), True, "decision_error")
+            decision = _decision_error()
         logger.bind(model_role="decision", model_id=model).info(
             "AI model role=decision model={} elapsed_ms={} status={}",
             model,

@@ -5,6 +5,7 @@ from typing import Protocol
 from ai_consultant_bot.ai_core.contracts import (
     AgentRequest,
     RoutingDecision,
+    RoutingReason,
     WorkflowPlan,
     WorkflowStep,
 )
@@ -43,6 +44,8 @@ def valid_decision(decision: object) -> bool:
         and type(decision.needs_clarification) is bool
         and isinstance(decision.reason_code, str)
         and decision.reason_code in REASON_CODES
+        and isinstance(decision.routing_reasons, tuple)
+        and all(isinstance(reason, RoutingReason) for reason in decision.routing_reasons)
         and isinstance(decision.knowledge_queries, tuple)
         and len(decision.knowledge_queries) <= MAX_KNOWLEDGE_QUERIES
         and all(

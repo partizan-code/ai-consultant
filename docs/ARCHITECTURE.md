@@ -271,9 +271,47 @@ cost и дополнительные JSON-поля. `DecisionResult.response` х
 ```
 
 Внутренний `RoutingDecision` сохраняет intent, workflow_id, needs_clarification,
-reason_code и пустые knowledge_queries: Jev не генерирует строки поиска.
+reason_code, типизированный кортеж `routing_reasons` (`RoutingReason`) и пустые
+knowledge_queries: Jev не генерирует строки поиска. `reason_code` сохраняет прежний
+смысл и не заменяется причинами выбора Workflow.
 `TextWorkflowRouter` проверяет контракт и выбирает только один из двух неизменяемых
 планов. Произвольные Workflow и идентификаторы специалистов не исполняются.
+
+`apply_decision_thresholds()` вычисляет все ограничения без короткого замыкания:
+маршрут Knowledge доступен только при пустом списке ограничений. Тогда возвращается
+единственная причина `knowledge_support_eligible`; иначе исполняется Legacy со всеми
+сработавшими причинами. Пороги и формула confidence сохранены.
+
+| Причина | Условие |
+| --- | --- |
+| `knowledge_support_eligible` | Все условия допуска в Knowledge выполнены |
+| `intent_requires_legacy` | Intent отличается от company_information/service |
+| `needs_clarification` | Noul уточнения >= 0.5 |
+| `multiple_intents` | Noul нескольких намерений >= 0.5 |
+| `confidence_unavailable` | Нет пригодной оценки confidence |
+| `confidence_below_threshold` | Confidence ниже decision_min_confidence (default 0.80) |
+| `ambiguous_probability_high` | Probability ambiguous >= 0.5 |
+| `decision_error` | Ожидаемая ошибка или отказ Decision; безопасный error_code отдельно |
+
+`workflow_trace().decision` проецирует причины без повторного вычисления условий,
+а также confidence, `needs_clarification_noul`, `multiple_intents_noul`,
+`ambiguous_probability`, reason_code и error_code. Числа передаются в исходном
+диапазоне [0, 1]; отсутствующие ответы и probabilities остаются `None`, не нулём.
+Проекция не сериализует сообщение, историю, Lead, поисковые запросы, промпты,
+сырые ответы и исключения. Новые поля доступны только в диагностике тестового чата,
+не добавляются в журналы, SQLite или историю модели.
+
+Для `intent=ambiguous` только `create_text_orchestrator()` передаёт Legacy отдельную
+инструкцию через необязательный `build_prompt(system_prompt_extension="")`.
+Текущий запрос определяет предмет, а история разрешает местоимения и отсылки.
+Known Lead и post применимы лишь при однозначной связи; knowledge не определяет
+предмет автоматически. Если контекста недостаточно, требуется нейтральное уточнение
+до цен, тарифов и продажной квалификации. При понятном контексте разговор продолжается;
+точная цена модели не выдумывается и не заменяется стартовым бюджетом категории.
+`SYSTEM_PROMPT`, production `create_orchestrator()` и `LegacyAgentRouter` сохранены:
+по умолчанию расширение пустое, парсер, Lead и ResponseValidator работают как прежде.
+Это инструкция модели, её фактическое соблюдение требует ручной приёмки;
+автономные mocks проверяют prompt, передачу контекста и прохождение Workflow.
 
 `prepare_decision_context()` создаёт копию текущего сообщения и до 12 последних
 реплик; история ограничена 6000 символами после очистки. Последнее входящее,
