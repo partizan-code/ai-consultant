@@ -25,7 +25,10 @@ from ai_consultant_bot.admin import (
     set_pause,
     update_settings,
 )
-from ai_consultant_bot.ai_core.diagnostics import workflow_trace
+from ai_consultant_bot.ai_core.sandbox_diagnostics import (
+    RetrievalDiagnostics,
+    sandbox_workflow_trace,
+)
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.connectors.catalog import definitions as builtin_definitions
@@ -232,16 +235,23 @@ def create_app(
         except ValueError:
             raise HTTPException(400, "Invalid test dialogue state") from None
         # This route never creates chat rows, jobs or a channel sending path.
+        diagnostics: list[RetrievalDiagnostics] = []
         if settings.external_apis_enabled:
-            result = await dialogue.reply_result(payload["text"], request.app.state.openrouter)
+            result = await dialogue.reply_result(
+                payload["text"], request.app.state.openrouter, diagnostics_sink=diagnostics.append
+            )
         else:
             async with OpenRouterClient(test_settings, transport=transport) as client:
-                result = await dialogue.reply_result(payload["text"], client)
+                result = await dialogue.reply_result(
+                    payload["text"], client, diagnostics_sink=diagnostics.append
+                )
         return {
             "reply": result.text,
             "state": dialogue.state(),
             "model": selected["model"],
-            "trace": workflow_trace(result, dialogue.knowledge.documents),
+            "trace": sandbox_workflow_trace(
+                result, dialogue.knowledge.documents, diagnostics[0] if diagnostics else None
+            ),
         }
 
     @app.get("/admin/chats/{chat_id}", dependencies=[Depends(require_admin)])

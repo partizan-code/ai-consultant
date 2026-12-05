@@ -35,6 +35,7 @@ from tests.decision_fixtures import (
     is_query_planner,
     planner_completion,
 )
+from tests.delivery_fixtures import DELIVERY_CASES, DELIVERY_DOCUMENTS
 
 HEADERS = {"Authorization": "Bearer synthetic-admin"}
 
@@ -58,6 +59,98 @@ def assert_no_customer_data(settings):
     with open_database(settings.database_path, timeout=1) as db:
         for table in ("chats", "messages", "leads", "jobs", "outgoing_attempts", "api_calls"):
             assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("case", DELIVERY_CASES, ids=lambda c: c.case_id)
+def test_admin_delivery_diagnostics_do_not_enter_sqlite_history_or_logs(tmp_path, case):
+    settings = settings_for(tmp_path)
+    settings.knowledge_base_path.mkdir()
+    for document in DELIVERY_DOCUMENTS:
+        (settings.knowledge_base_path / document.source).write_text(document.text, encoding="utf-8")
+    records, retrieval_payloads = [], []
+
+    def handler(request):
+        body = json.loads(request.content)
+        if is_decision(body):
+            return decision_completion()
+        if is_query_planner(body):
+            return planner_completion(case.queries)
+        context = json.loads(body["messages"][1]["content"])
+        retrieval_payloads.append(context["evidence"])
+        return completion(
+            {
+                "reply": case.reply,
+                "kind": "answer",
+                "evidence_ids": [
+                    next(
+                        item["evidence_id"]
+                        for item in context["evidence"]
+                        if item["text"].startswith(section + "\n")
+                    )
+                    for section in case.used_sections
+                ],
+            }
+        )
+
+    async def run():
+        app = create_app(settings, transport=httpx.MockTransport(handler))
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://testserver"
+            ) as client:
+                state = empty_test_state()
+                body = {"text": case.message, "state": state}
+                assert (await client.post("/admin/test-chat/reply", json=body)).status_code == 401
+                if case.case_id == "K05":
+                    previous = await client.post(
+                        "/admin/test-chat/reply",
+                        headers=HEADERS,
+                        json={"text": "Сколько стоит доставка дивана в Минск?", "state": state},
+                    )
+                    state = previous.json()["state"]
+                response = await client.post(
+                    "/admin/test-chat/reply",
+                    headers=HEADERS,
+                    json={"text": case.message, "state": state},
+                )
+                assert response.status_code == 200
+                data = response.json()
+                assert data["reply"] == case.reply
+                trace = data["trace"]
+                details = trace["knowledge_support"]
+                assert set(details["retrieval"]) == {"queries", "planner_status", "evidence"}
+                assert details["retrieval"]["queries"] == list(case.queries)
+                assert details["retrieval"]["planner_status"] == "planned"
+                assert details["retrieval"]["evidence"] == retrieval_payloads[-1]
+                selected = details["support"]["selected_evidence_ids"]
+                unused = details["support"]["unused_evidence_ids"]
+                assert set(selected).isdisjoint(unused)
+                assert set(selected) | set(unused) == {
+                    item["evidence_id"] for item in retrieval_payloads[-1]
+                }
+                assert {item["evidence_id"] for item in trace["sources"]} == set(selected)
+                assert len(selected) == len(case.used_sections)
+                assert unused
+                assert "knowledge_support" not in json.dumps(data["state"])
+                assert "evidence_id" not in json.dumps(data["state"])
+                assert all(set(item) == {"direction", "text"} for item in data["state"]["history"])
+            with open_database(settings.database_path, timeout=1) as db:
+                dump = " ".join(db.iterdump())
+                for query in case.queries:
+                    assert query not in dump
+                assert "kb_" not in dump and "3,50" not in dump
+        assert_no_customer_data(settings)
+
+    sink = logger.add(lambda message: records.append(message.record))
+    try:
+        asyncio.run(run())
+    finally:
+        logger.remove(sink)
+    logs = str([(item["message"], item["extra"]) for item in records])
+    for query in case.queries:
+        assert query not in logs
+    assert case.reply not in logs
+    assert "3,50" not in logs and "611-84-22" not in logs and "kb_" not in logs
 
 
 def test_support_prompt_applies_without_restart_and_persists_with_session_state(tmp_path):

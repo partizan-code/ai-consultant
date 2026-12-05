@@ -88,6 +88,37 @@ def show_agent_work(trace: dict | None) -> None:
                 st.text("Документы не передавались.")
         elif not trace["sources"]:
             st.text("Ответ без ссылок на источники.")
+        details = trace.get("knowledge_support")
+        if details is not None:
+            retrieval, support = details["retrieval"], details["support"]
+            st.caption("Planner: фактические поисковые запросы")
+            status = retrieval["planner_status"]
+            st.text(
+                "Статус Planner: "
+                + QUERY_PLANNER_STATUS_LABELS.get(status, status or "Без Planner")
+            )
+            st.text(f"Количество запросов: {len(retrieval['queries'])}")
+            for index, query in enumerate(retrieval["queries"], start=1):
+                st.text(f"{index}. {query}")
+            st.caption("Retrieval: все найденные фрагменты (в пределах лимита выдачи)")
+            selected = set(support["selected_evidence_ids"])
+            for item in retrieval["evidence"]:
+                usage = "Выбран Support" if item["evidence_id"] in selected else "Не выбран Support"
+                st.text(
+                    f"{item['source']} · {item['evidence_id']} · "
+                    f"relevance={item['relevance']:.4f} · {usage}"
+                )
+                st.text(item["text"])
+            if not retrieval["evidence"]:
+                st.text("Фрагменты не найдены.")
+            st.caption("Support: ссылки, заявленные моделью в ответе")
+            st.text("SupportKind: " + support["kind"])
+            st.text(
+                "Выбранные Evidence ID: " + (", ".join(support["selected_evidence_ids"]) or "—")
+            )
+            st.text(
+                "Не выбранные Evidence ID: " + (", ".join(support["unused_evidence_ids"]) or "—")
+            )
 
 
 def empty_test_state() -> dict:

@@ -329,6 +329,40 @@ def test_agent_diagnostics_belong_to_each_reply_and_clear_with_test_chat(
                 if index == 1
                 else [],
                 "context_sources": [] if index == 1 else ["catalog.md"],
+                **(
+                    {
+                        "knowledge_support": {
+                            "retrieval": {
+                                "queries": [
+                                    "доставка синтетический-город",
+                                    "согласование логистика",
+                                ],
+                                "planner_status": planner_status,
+                                "evidence": [
+                                    {
+                                        "source": "service.md",
+                                        "evidence_id": "evidence-1",
+                                        "relevance": 7.25,
+                                        "text": "Полный ограниченный фрагмент доставки <script>данные</script>",
+                                    },
+                                    {
+                                        "source": "other.md",
+                                        "evidence_id": "evidence-2",
+                                        "relevance": 1.5,
+                                        "text": "Другой найденный фрагмент",
+                                    },
+                                ],
+                            },
+                            "support": {
+                                "kind": "answer",
+                                "selected_evidence_ids": ["evidence-1"],
+                                "unused_evidence_ids": ["evidence-2"],
+                            },
+                        }
+                    }
+                    if index == 1
+                    else {}
+                ),
             },
         }
 
@@ -346,6 +380,19 @@ def test_agent_diagnostics_belong_to_each_reply_and_clear_with_test_chat(
     assert "request-1" in first and "request-2" not in first
     assert "knowledge_support" in first and "service.md · evidence-1" in first
     assert f"Планирование запросов (Planner): {planner_label}" in first
+    for text in (
+        "Количество запросов: 2",
+        "доставка синтетический-город",
+        "согласование логистика",
+        "relevance=7.2500 · Выбран Support",
+        "relevance=1.5000 · Не выбран Support",
+        "Полный ограниченный фрагмент доставки <script>данные</script>",
+        "Другой найденный фрагмент",
+        "SupportKind: answer",
+        "Выбранные Evidence ID: evidence-1",
+        "Не выбранные Evidence ID: evidence-2",
+    ):
+        assert text in first and text not in second
     assert "Переход к Legacy" not in first
     assert "request-2" in second and "request-1" not in second
     assert "legacy_consultation" in second and "catalog.md" in second

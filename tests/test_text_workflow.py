@@ -25,7 +25,12 @@ from ai_consultant_bot.ai_core.contracts import (
     valid_result,
 )
 from ai_consultant_bot.ai_core.decision import DecisionRouter
-from ai_consultant_bot.ai_core.knowledge import KnowledgeSpecialist, search_knowledge
+from ai_consultant_bot.ai_core.knowledge import (
+    MAX_FRAGMENT_CHARS,
+    MAX_RESULTS,
+    KnowledgeSpecialist,
+    search_knowledge,
+)
 from ai_consultant_bot.ai_core.legacy import build_legacy_request, create_orchestrator
 from ai_consultant_bot.ai_core.orchestrator import MainOrchestrator
 from ai_consultant_bot.ai_core.registry import AgentRegistry
@@ -55,6 +60,7 @@ from tests.decision_fixtures import (
     is_query_planner,
     planner_completion,
 )
+from tests.delivery_fixtures import DATE_QUERIES, DELIVERY_CASES, DELIVERY_DOCUMENTS
 
 DOCUMENTS = (
     KnowledgeDocument("company.md", "## О компании\nКомпания основана в 2004 году.\n"),
@@ -153,6 +159,145 @@ def test_search_ranks_phrase_and_heading_over_incidental_words():
         KnowledgeDocument("hours.md", "## Режим работы\nРежим работы: ежедневно 10–20."),
     )
     assert search_knowledge("режим работы", documents).evidence[0].source == "hours.md"
+
+
+@pytest.mark.parametrize(
+    "case", [item for item in DELIVERY_CASES if item.case_id != "K05"], ids=lambda c: c.case_id
+)
+def test_delivery_retrieval_finds_substantive_sections_for_original_and_planned_queries(case):
+    for query in (case.message, case.queries):
+        evidence = search_knowledge(query, DELIVERY_DOCUMENTS).evidence
+        assert len(evidence) <= MAX_RESULTS
+        assert all(len(item.text) <= MAX_FRAGMENT_CHARS for item in evidence)
+        for section in case.used_sections:
+            assert any(item.text.startswith(section + "\n") for item in evidence)
+        tariffs = next(
+            item for item in evidence if item.text.startswith("## Доставка по Беларуси\n")
+        )
+        for fact in ("3,50", "минимум 85", "55 руб.", "+375 (29) 611-84-22"):
+            assert fact in tariffs.text
+        if case.case_id not in ("K03", "K06"):
+            assert evidence[0] == tariffs
+        if case.case_id == "K03":
+            procedure = next(
+                item.text for item in evidence if item.text.startswith("## Оформление")
+            )
+            assert "Уведомление о готовности и внесение остатка оплаты" in procedure
+            assert "Согласование доставки и сборки" in procedure
+            assert "100% оплаты" in tariffs.text
+
+
+def test_independent_queries_preserve_procedure_and_contact_without_duplicate_evidence():
+    documents = (
+        KnowledgeDocument(
+            "procedure.md", "## Оформление заказа\nУведомление о готовности и остаток оплаты."
+        ),
+        KnowledgeDocument(
+            "contacts.md", "## Контакт логистики\nСлужба логистики: синтетический контакт."
+        ),
+        *(
+            KnowledgeDocument(
+                f"incidental-{index}.md",
+                f"## Оформление заказа {index}\nГотовность и оплата заказа.",
+            )
+            for index in range(8)
+        ),
+    )
+    queries = (DATE_QUERIES[0], "контакт службы логистики")
+    output = search_knowledge(queries, documents, max_results=2)
+    assert {item.source for item in output.evidence} == {"procedure.md", "contacts.md"}
+    combined = search_knowledge((*queries, *queries), documents)
+    assert len(combined.evidence) == MAX_RESULTS
+    assert len({item.evidence_id for item in combined.evidence}) == MAX_RESULTS
+
+
+def test_markdown_subsections_keep_parent_context_and_fragment_limits():
+    document = KnowledgeDocument(
+        "nested.md", "# Компания\n## Доставка\n### Тарифы\n" + "За городом по километрам.\n" * 50
+    )
+    output = search_knowledge("доставка тарифы", (document,), max_fragment_chars=100)
+    assert output.evidence
+    assert all(item.text.startswith("## Доставка\n### Тарифы\n") for item in output.evidence)
+    assert all(len(item.text) <= 100 for item in output.evidence)
+
+
+@pytest.mark.parametrize("case", DELIVERY_CASES, ids=lambda c: c.case_id)
+def test_mocked_delivery_workflow_distinguishes_retrieval_citations_and_reply(case, tmp_path):
+    from ai_consultant_bot.ai_core.diagnostics import workflow_trace
+    from ai_consultant_bot.ai_core.sandbox_diagnostics import sandbox_workflow_trace
+
+    captured, support_contexts, planner_contexts = [], [], []
+
+    def handler(request):
+        body = json.loads(request.content)
+        if is_decision(body):
+            return decision_completion()
+        if is_query_planner(body):
+            context = json.loads(body["messages"][1]["content"])
+            planner_contexts.append(context)
+            if case.case_id == "K05":
+                assert "доставк" in json.dumps(context, ensure_ascii=False).lower()
+            # Mock output exercises transport, parsing and forwarding. It cannot
+            # establish whether a live model will follow the planner instruction.
+            return planner_completion(case.queries)
+        context = json.loads(body["messages"][1]["content"])
+        support_contexts.append(context)
+        ids = [
+            next(
+                item["evidence_id"]
+                for item in context["evidence"]
+                if item["text"].startswith(section + "\n")
+            )
+            for section in case.used_sections
+        ]
+        return completion(support_json(ids, reply=case.reply))
+
+    async def run():
+        settings = Settings(
+            openrouter_api_key="synthetic-key", knowledge_base_path=tmp_path / "absent"
+        )
+        dialogue = ModelDialogue(settings, knowledge=DELIVERY_DOCUMENTS)
+        async with OpenRouterClient(settings, transport=httpx.MockTransport(handler)) as client:
+            if case.case_id == "K05":
+                await dialogue.reply("Сколько стоит доставка дивана в Минск?", client)
+            result = await dialogue.reply_result(
+                case.message, client, diagnostics_sink=captured.append
+            )
+        assert len(captured) == 1
+        retrieval = captured[0]
+        assert retrieval.queries == case.queries
+        assert retrieval.planner_status is QueryPlannerStatus.PLANNED
+        assert retrieval.evidence == result.evidence
+        assert [item.evidence_id for item in retrieval.evidence] == [
+            item["evidence_id"] for item in support_contexts[-1]["evidence"]
+        ]
+        assert result.text == case.reply
+        assert result.output.kind is SupportKind.ANSWER
+        assert len(result.output.evidence_ids) == len(case.used_sections)
+        assert set(result.output.evidence_ids) < {item.evidence_id for item in result.evidence}
+        assert "+375 (29) 611-84-22" in result.text
+        if case.case_id != "K03":
+            for fact in ("3,50 BYN/км", "85 BYN", "55 BYN"):
+                assert fact in result.text
+            assert "2500" not in result.text
+            assert "Итог" in result.text or "итог" in result.text
+        else:
+            assert result.text.index("остаток оплаты") < result.text.index("согласуйте")
+            assert "полной оплаты" in result.text
+        trace = sandbox_workflow_trace(result, DELIVERY_DOCUMENTS, retrieval)
+        details = trace["knowledge_support"]
+        assert details["support"]["selected_evidence_ids"] == result.output.evidence_ids
+        assert len(details["support"]["unused_evidence_ids"]) == len(result.evidence) - len(
+            case.used_sections
+        )
+        assert "knowledge_support" not in workflow_trace(result, DELIVERY_DOCUMENTS)
+        state = dialogue.state()
+        assert all(set(item) == {"direction", "text"} for item in state["history"])
+        assert "evidence_id" not in json.dumps(state)
+        assert "knowledge_queries" not in json.dumps(state)
+
+    asyncio.run(run())
+    assert planner_contexts[-1]["message"] == case.message
 
 
 @pytest.mark.parametrize(

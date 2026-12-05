@@ -436,7 +436,34 @@ def test_test_chat_trace_is_request_local_and_does_not_expose_payloads(
         ]
         assert all(trace["request_id"] in event["message"] for event in events)
         assert all(event["exception"] is None for event in events)
-    diagnostic_output = json.dumps(traces) + str(
+    # The existing projection and logs stay content-free. The explicitly separate
+    # sandbox projection intentionally contains queries and bounded evidence.
+    content_free = [
+        {key: value for key, value in trace.items() if key != "knowledge_support"}
+        for trace in traces
+    ]
+    for trace_index, trace in enumerate(traces):
+        if kind == "legacy":
+            assert "knowledge_support" not in trace
+        else:
+            details = trace["knowledge_support"]
+            assert set(details) == {"retrieval", "support"}
+            assert len(details["retrieval"]["evidence"]) > 1
+            assert "private-knowledge-marker" in json.dumps(details)
+            assert details["retrieval"]["queries"] == (
+                [
+                    "private-message-marker Доставка",
+                    *(["private-reply-marker"] if trace_index else []),
+                ]
+                if planner_fallback
+                else ["доставка private-query-marker"]
+            )
+            assert details["support"]["kind"] == kind
+            assert details["support"]["selected_evidence_ids"] == (
+                [selected_sources[0]["evidence_id"]] if kind == "answer" else []
+            )
+            assert len(details["support"]["unused_evidence_ids"]) >= 1
+    diagnostic_output = json.dumps(content_free) + str(
         [(record["message"], record["extra"]) for record in records]
     )
     for marker in ("message", "reply", "prompt", "knowledge", "lead", "key", "provider", "query"):

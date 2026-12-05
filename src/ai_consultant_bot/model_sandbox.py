@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
@@ -22,6 +22,7 @@ from ai_consultant_bot.ai_core.query_planner import (
     DEFAULT_KNOWLEDGE_QUERY_PLANNER_PROMPT,
     validate_query_planner_prompt,
 )
+from ai_consultant_bot.ai_core.sandbox_diagnostics import RetrievalDiagnostics
 from ai_consultant_bot.ai_core.support import DEFAULT_SUPPORT_SYSTEM_PROMPT, validate_support_prompt
 from ai_consultant_bot.ai_core.text_workflow import create_text_orchestrator
 from ai_consultant_bot.api_http import APIError
@@ -158,7 +159,13 @@ class ModelDialogue:
     async def reply(self, text: str, client: OpenRouterClient) -> str:
         return (await self.reply_result(text, client)).text
 
-    async def reply_result(self, text: str, client: OpenRouterClient) -> OrchestrationResult:
+    async def reply_result(
+        self,
+        text: str,
+        client: OpenRouterClient,
+        *,
+        diagnostics_sink: Callable[[RetrievalDiagnostics], None] | None = None,
+    ) -> OrchestrationResult:
         """Return validated workflow metadata along with the reply, without storing it in history."""
         text = text.strip()
         if not text or len(text) > self.settings.history_context_chars:
@@ -191,6 +198,7 @@ class ModelDialogue:
             self.support_system_prompt,
             self.decision_policy,
             self.knowledge_query_planner_prompt,
+            diagnostics_sink=diagnostics_sink,
         ).run(request)
         if self.state() != before:
             raise APIError("ai_core", "test_dialogue_superseded")
