@@ -20,6 +20,7 @@ from ai_consultant_bot.ai_core.query_planner import (
     DEFAULT_KNOWLEDGE_QUERY_PLANNER_PROMPT,
     QUERY_PLANNER_PROMPT_MAX_CHARS,
 )
+from ai_consultant_bot.ai_core.sales import DEFAULT_SALES_SYSTEM_PROMPT, SALES_PROMPT_MAX_CHARS
 from ai_consultant_bot.ai_core.support import (
     DEFAULT_SUPPORT_SYSTEM_PROMPT,
     SUPPORT_PROMPT_MAX_CHARS,
@@ -686,7 +687,8 @@ def show_settings(settings: Settings) -> None:
             key="settings_model",
         )
         st.caption(
-            "Основная модель используется в production. Decision и Support работают в тестовом чате."
+            "Основная модель используется в production и Sales. "
+            "Decision, Support и Sales работают в тестовом чате."
         )
         decision_model = st.text_input(
             "Decision Model (OpenRouter Decisions API)",
@@ -734,6 +736,13 @@ def show_settings(settings: Settings) -> None:
             height=260,
             key="settings_support_system_prompt",
         )
+        sales_prompt = st.text_area(
+            "Инструкция Sales Specialist",
+            value=data.get("sales_system_prompt", DEFAULT_SALES_SYSTEM_PROMPT),
+            max_chars=SALES_PROMPT_MAX_CHARS,
+            height=260,
+            key="settings_sales_system_prompt",
+        )
         if st.form_submit_button("Сохранить настройки"):
             admin_request(
                 settings,
@@ -747,6 +756,7 @@ def show_settings(settings: Settings) -> None:
                     "decision_policy": decision_prompt,
                     "knowledge_query_planner_prompt": planner_prompt,
                     "support_system_prompt": support_prompt,
+                    "sales_system_prompt": sales_prompt,
                 },
             )
             st.success("Настройки сохранены.")

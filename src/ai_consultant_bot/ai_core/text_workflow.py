@@ -15,10 +15,12 @@ from ai_consultant_bot.ai_core.responses import ResponseComposer, ResponseValida
 from ai_consultant_bot.ai_core.routing import (
     KNOWLEDGE,
     LEGACY_CONSULTATION,
+    SALES,
     SUPPORT,
     TextWorkflowRouter,
 )
 from ai_consultant_bot.ai_core.runtime import AgentRuntime
+from ai_consultant_bot.ai_core.sales import DEFAULT_SALES_SYSTEM_PROMPT, SalesSpecialist
 from ai_consultant_bot.ai_core.sandbox_diagnostics import RetrievalDiagnostics
 from ai_consultant_bot.ai_core.support import DEFAULT_SUPPORT_SYSTEM_PROMPT, SupportSpecialist
 from ai_consultant_bot.config import Settings
@@ -61,6 +63,7 @@ def create_text_orchestrator(
     decision_policy: str = DEFAULT_DECISION_POLICY,
     knowledge_query_planner_prompt: str = DEFAULT_KNOWLEDGE_QUERY_PLANNER_PROMPT,
     *,
+    sales_system_prompt: str = DEFAULT_SALES_SYSTEM_PROMPT,
     diagnostics_sink: Callable[[RetrievalDiagnostics], None] | None = None,
 ) -> MainOrchestrator:
     registry = AgentRegistry()
@@ -81,6 +84,7 @@ def create_text_orchestrator(
         ),
     )
     registry.register(SUPPORT, SupportSpecialist(settings, client, support_system_prompt))
+    registry.register(SALES, SalesSpecialist(settings, client, system_prompt=sales_system_prompt))
     return MainOrchestrator(
         AgentRuntime(registry),
         TextWorkflowRouter(),

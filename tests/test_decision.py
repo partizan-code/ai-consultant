@@ -23,7 +23,12 @@ from ai_consultant_bot.ai_core.diagnostics import workflow_trace
 from ai_consultant_bot.ai_core.legacy import build_legacy_request, create_orchestrator
 from ai_consultant_bot.ai_core.query_planner import KnowledgeQueryPlanner, parse_queries
 from ai_consultant_bot.ai_core.responses import OrchestrationError
-from ai_consultant_bot.ai_core.routing import LEGACY_PLAN, SUPPORT_PLAN, TextWorkflowRouter
+from ai_consultant_bot.ai_core.routing import (
+    LEGACY_PLAN,
+    SALES_PLAN,
+    SUPPORT_PLAN,
+    TextWorkflowRouter,
+)
 from ai_consultant_bot.ai_core.text_workflow import create_text_orchestrator
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
@@ -309,7 +314,11 @@ def test_all_intents_use_only_allowlisted_workflows(intent):
     result = asyncio.run(DecisionRouter(Settings(), client).decide(request_data()))
     assert result.decision.intent == intent
     assert TextWorkflowRouter().route(result.decision) == (
-        SUPPORT_PLAN if intent in ("company_information", "service") else LEGACY_PLAN
+        SUPPORT_PLAN
+        if intent in ("company_information", "service")
+        else SALES_PLAN
+        if intent == "sales"
+        else LEGACY_PLAN
     )
     client.complete_with_usage.assert_not_awaited()
 

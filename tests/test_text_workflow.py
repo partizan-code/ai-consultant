@@ -521,7 +521,7 @@ def test_explicit_service_routes_to_knowledge_support(text):
         "Покажите диваны в рассрочку",
     ],
 )
-def test_ambiguous_sales_and_mixed_intents_keep_legacy(text):
+def test_ambiguous_decision_keeps_legacy_regardless_of_message_text(text):
     client = AsyncMock(spec=OpenRouterClient)
     client.decisions.return_value = decision_response_data(workflow=LEGACY_CONSULTATION)
     result = asyncio.run(DecisionRouter(Settings(), client).decide(request_data(text)))

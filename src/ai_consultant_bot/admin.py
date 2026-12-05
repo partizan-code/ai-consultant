@@ -15,6 +15,7 @@ from ai_consultant_bot.ai_core.query_planner import (
     DEFAULT_KNOWLEDGE_QUERY_PLANNER_PROMPT,
     validate_query_planner_prompt,
 )
+from ai_consultant_bot.ai_core.sales import DEFAULT_SALES_SYSTEM_PROMPT, validate_sales_prompt
 from ai_consultant_bot.ai_core.support import DEFAULT_SUPPORT_SYSTEM_PROMPT, validate_support_prompt
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.storage import (
@@ -55,6 +56,9 @@ def read_settings(settings: Settings) -> dict[str, Any]:
                 connection, "knowledge_query_planner_prompt", DEFAULT_KNOWLEDGE_QUERY_PLANNER_PROMPT
             ),
             "support_system_prompt": read_support_prompt(connection),
+            "sales_system_prompt": read_optional_setting(
+                connection, "sales_system_prompt", DEFAULT_SALES_SYSTEM_PROMPT
+            ),
         }
 
 
@@ -81,6 +85,7 @@ def update_settings(
     support_model: str | None = None,
     decision_policy: str | None = None,
     knowledge_query_planner_prompt: str | None = None,
+    sales_system_prompt: str | None = None,
 ) -> dict[str, Any]:
     values = {}
     for key, value in (
@@ -101,6 +106,8 @@ def update_settings(
             values[key] = value
     if support_system_prompt is not None:
         values["support_system_prompt"] = validate_support_prompt(support_system_prompt)
+    if sales_system_prompt is not None:
+        values["sales_system_prompt"] = validate_sales_prompt(sales_system_prompt)
     if decision_policy is not None:
         values["decision_policy"] = validate_decision_policy(decision_policy)
     if knowledge_query_planner_prompt is not None:

@@ -13,9 +13,11 @@ from ai_consultant_bot.ai_core.contracts import (
 LEGACY_CONSULTATION = "legacy_consultation"
 KNOWLEDGE = "knowledge"
 SUPPORT = "support"
+SALES = "sales"
 LEGACY_PLAN = WorkflowPlan(LEGACY_CONSULTATION, (WorkflowStep(LEGACY_CONSULTATION),))
 SUPPORT_PLAN = WorkflowPlan("knowledge_support", (WorkflowStep(KNOWLEDGE), WorkflowStep(SUPPORT)))
-WORKFLOWS = {plan.workflow_id: plan for plan in (LEGACY_PLAN, SUPPORT_PLAN)}
+SALES_PLAN = WorkflowPlan(SALES, (WorkflowStep(SALES),))
+WORKFLOWS = {plan.workflow_id: plan for plan in (LEGACY_PLAN, SUPPORT_PLAN, SALES_PLAN)}
 MAX_KNOWLEDGE_QUERIES = 3
 MAX_QUERY_CHARS = 200
 INTENTS = frozenset(("company_information", "service", "sales", "product", "mixed", "ambiguous"))
@@ -58,6 +60,17 @@ def valid_decision(decision: object) -> bool:
             or (
                 decision.intent in ("company_information", "service")
                 and not decision.needs_clarification
+            )
+        )
+        and (
+            decision.workflow_id != SALES
+            or (
+                decision.intent == "sales"
+                and not decision.needs_clarification
+                and decision.reason_code in ("sales_request", "context_followup")
+                and all(
+                    reason is RoutingReason.SALES_ELIGIBLE for reason in decision.routing_reasons
+                )
             )
         )
     )

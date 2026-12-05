@@ -470,6 +470,7 @@ def test_panel_settings_status_and_reload(backend: SimpleNamespace) -> None:
     app.number_input(key="settings_decision_min_confidence").set_value(0.85)
     app.text_area(key="settings_decision_policy").set_value("Новая инструкция Decision.")
     app.text_area(key="settings_support_system_prompt").set_value("Новая инструкция Support.")
+    app.text_area(key="settings_sales_system_prompt").set_value("Новая инструкция Sales.")
     app.text_area(key="settings_knowledge_query_planner_prompt").set_value(
         "Новая инструкция Planner."
     )
@@ -481,6 +482,7 @@ def test_panel_settings_status_and_reload(backend: SimpleNamespace) -> None:
         "decision_min_confidence": 0.85,
         "decision_policy": "Новая инструкция Decision.",
         "support_system_prompt": "Новая инструкция Support.",
+        "sales_system_prompt": "Новая инструкция Sales.",
         "knowledge_query_planner_prompt": "Новая инструкция Planner.",
     }
     button(app, "Обновить базу знаний").click().run()
@@ -1343,6 +1345,7 @@ def test_timer_keeps_settings_edits_and_shows_current_saved_values(
     app.radio(key="panel_section").set_value("Настройки").run()
     app.session_state["settings_model"] = "unsaved/model"
     app.session_state["settings_support_system_prompt"] = "Несохранённая инструкция"
+    app.session_state["settings_sales_system_prompt"] = "Несохранённая инструкция Sales"
     app.session_state["settings_decision_api_model"] = "unsaved/decision"
     app.session_state["settings_support_model"] = "unsaved/support"
     app.session_state["settings_decision_policy"] = "Несохранённая инструкция Decision"
@@ -1354,6 +1357,7 @@ def test_timer_keeps_settings_edits_and_shows_current_saved_values(
     assert not app.exception
     assert app.session_state["settings_model"] == "unsaved/model"
     assert app.session_state["settings_support_system_prompt"] == "Несохранённая инструкция"
+    assert app.session_state["settings_sales_system_prompt"] == "Несохранённая инструкция Sales"
     assert app.session_state["settings_decision_api_model"] == "unsaved/decision"
     assert app.session_state["settings_support_model"] == "unsaved/support"
     assert app.session_state["settings_decision_policy"] == "Несохранённая инструкция Decision"

@@ -16,7 +16,7 @@ from ai_consultant_bot.ai_core.contracts import (
     RoutingReason,
 )
 from ai_consultant_bot.ai_core.responses import OrchestrationError
-from ai_consultant_bot.ai_core.routing import LEGACY_CONSULTATION, valid_decision
+from ai_consultant_bot.ai_core.routing import LEGACY_CONSULTATION, SALES, valid_decision
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.decisions import (
@@ -186,7 +186,7 @@ def apply_decision_thresholds(
     confidence = choice_confidence(primary, response.model)
     needs_clarification = clarify.noul >= NOUL_POSITIVE_THRESHOLD
     routing_reasons = []
-    if primary.choice not in ("company_information", "service"):
+    if primary.choice not in ("company_information", "service", "sales"):
         routing_reasons.append(RoutingReason.INTENT_REQUIRES_LEGACY)
     if needs_clarification:
         routing_reasons.append(RoutingReason.NEEDS_CLARIFICATION)
@@ -201,9 +201,14 @@ def apply_decision_thresholds(
         and primary.probabilities["ambiguous"] >= NOUL_POSITIVE_THRESHOLD
     ):
         routing_reasons.append(RoutingReason.AMBIGUOUS_PROBABILITY_HIGH)
-    support = not routing_reasons
-    if support:
-        routing_reasons.append(RoutingReason.KNOWLEDGE_SUPPORT_ELIGIBLE)
+    workflow_id = LEGACY_CONSULTATION
+    if not routing_reasons:
+        if primary.choice == "sales":
+            workflow_id = SALES
+            routing_reasons.append(RoutingReason.SALES_ELIGIBLE)
+        else:
+            workflow_id = "knowledge_support"
+            routing_reasons.append(RoutingReason.KNOWLEDGE_SUPPORT_ELIGIBLE)
     reasons = {
         "company_information": "information_question",
         "service": "service_question",
@@ -214,7 +219,7 @@ def apply_decision_thresholds(
     }
     decision = RoutingDecision(
         primary.choice,
-        "knowledge_support" if support else LEGACY_CONSULTATION,
+        workflow_id,
         (),
         needs_clarification,
         "clarification_required" if needs_clarification else reasons[primary.choice],

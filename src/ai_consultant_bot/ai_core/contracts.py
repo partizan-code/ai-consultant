@@ -55,6 +55,7 @@ class RequestMetadata:
 
 class RoutingReason(StrEnum):
     KNOWLEDGE_SUPPORT_ELIGIBLE = "knowledge_support_eligible"
+    SALES_ELIGIBLE = "sales_eligible"
     INTENT_REQUIRES_LEGACY = "intent_requires_legacy"
     NEEDS_CLARIFICATION = "needs_clarification"
     MULTIPLE_INTENTS = "multiple_intents"
@@ -67,7 +68,7 @@ class RoutingReason(StrEnum):
 @dataclass(frozen=True)
 class RoutingDecision:
     intent: Literal["company_information", "service", "sales", "product", "mixed", "ambiguous"]
-    workflow_id: Literal["knowledge_support", "legacy_consultation"]
+    workflow_id: Literal["knowledge_support", "sales", "legacy_consultation"]
     knowledge_queries: tuple[str, ...]
     needs_clarification: bool
     reason_code: Literal[

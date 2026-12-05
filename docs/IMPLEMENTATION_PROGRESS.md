@@ -5,76 +5,86 @@
 Актуально на 6 декабря 2026 года. Основные возможности первой версии реализованы.
 Этот документ содержит текущую сводку готовности и границы проверки.
 
-## Текущий этап: самостоятельный Sales Specialist
+## Текущий этап: Sales Specialist в административном тестовом чате
 
 Разработка выполнена локально в режиме DEVELOPMENT в `main` от
-`539d06abb3219b9cadbcacb070abf52767ff5b9f`; исходные working tree и index были чистыми.
-Перед правками GitHub API подтвердил тот же HEAD `main`; актуальные `AGENTS.md`
+`0dcf1fdfd1ec3bb2454d7426d77f8f46c5d8611a`; исходные working tree и index были чистыми.
+GitHub API подтвердил ожидаемый HEAD `main`; актуальные `AGENTS.md`
 и `PYTHON_STANDARD.md` прочитаны из `partizan-code/codex-config`.
 Ветка и upstream `origin/main` сохранены.
 
-`SalesSpecialist` получил самостоятельный default prompt: квалификация потребности,
-содержательная работа с возражениями, телефон как коммерческая цель, принятие отказа
-без повторных просьб и приглашение в салон по фактам knowledge. Нет обязательного
-порядка полей, полной анкеты и консультации по конкретным моделям. Изменяемый prompt
-проверяется Python-конструктором; сохранение в настройках и панель не добавлены.
+Тестовая фабрика `create_text_orchestrator()` регистрирует существующий
+`SalesSpecialist` под ID `sales`; новый одноступенчатый `SALES_PLAN` добавлен
+в allowlist. Маршрутизация после одного Decisions-вызова:
 
-Общий механизм `LegacyConsultationAgent` расширен параметрами `system_prompt`
-и `normalization_profile`. Sales вызывает существующие `complete_with_usage()`
-и `parse_consultation(..., normalization_profile="sales")` один раз; нормализатор
-предыдущего этапа используется без изменений и дублирования. Legacy сохраняет
-прежний `SYSTEM_PROMPT`, профиль `legacy` и свои дополнительные инструкции.
-Расширения оплаты и ambiguous в Sales не передаются. Снимки истории, `known_lead`,
-knowledge, поста, dialogue_state, лимиты, проверка телефона, безопасные ошибки,
-Usage и отмена запроса используют существующий механизм.
+| Intent / условие | Workflow |
+| --- | --- |
+| `company_information`, `service` при допуске | Knowledge → Support |
+| `sales` при допуске | Sales |
+| `product`, `mixed`, `ambiguous`, недопуск, ожидаемая ошибка Decision | Legacy |
 
-`ConsultationOutput` обобщает прежний payload; `LegacyConsultationOutput` остаётся
-alias того же класса. Composer и Validator пропускают корректную частичную заявку
-в одном шаге `sales` или `legacy_consultation`, сохраняя проверки статуса, текста,
-лимитов, Lead, `cleared_fields` и порядка шагов. Диагностическая проекция использует
-общий тип без расширения UI и без представления контекста как использованных Evidence.
+Прежние confidence, Noul и ambiguous thresholds, формула уверенности, Policy
+и критерии классификации сохранены. Sales допускается без уточнения и нескольких
+намерений, при достаточной уверенности и отсутствии высокой ambiguous probability.
+Python проверяет контракт; противоречивое решение Sales возвращает Legacy.
+Runtime, Orchestrator, Composer, Validator и сам специалист переиспользуются.
+`ModelDialogue` применяет проверенные частичные обновления и отзывы Lead,
+сохраняет остальные поля и добавляет ответ в history только после Validator.
 
-Изменённые файлы этого этапа:
+В существующую форму «Настройки» и GET/PUT API добавлен `sales_system_prompt`:
+default `DEFAULT_SALES_SYSTEM_PROMPT`, проверка `validate_sales_prompt()`, лимит
+`SALES_PROMPT_MAX_CHARS` (12 000). Все значения проверяются до записи и сохраняются
+одной транзакцией в таблице `settings`. Проверены default, изменение, использование
+в следующем тестовом запросе, повторное чтение после перезапуска приложения,
+отклонение пустого/длинного/нестрокового значения и атомарность ошибочного обновления.
+Рабочая БД и сохранённые настройки пользователя не менялись.
+
+Диагностика показывает этап Sales, `workflow_id=sales`, фактические токены,
+стоимость и существующие Usage. Переданные документы показаны как контекст,
+а не использованные Evidence. Новых диагностических payload нет; внутренние
+промпты не раскрываются, диагностика не изменяет Lead и историю.
+Карточка сохраняет семь существующих полей.
+
+Изменённые файлы:
 
 | Каталог | Файлы |
 | --- | --- |
-| `src/ai_consultant_bot/` | `consultation.py` |
-| `src/ai_consultant_bot/ai_core/` | `sales.py` (новый), `legacy.py`, `contracts.py`, `responses.py`, `diagnostics.py` |
-| `tests/` | `test_sales_specialist.py` (новый) |
-| `docs/` | `ARCHITECTURE.md`, `ROADMAP.md`, `IMPLEMENTATION_PROGRESS.md` |
+| `src/ai_consultant_bot/ai_core/` | `contracts.py`, `decision.py`, `routing.py`, `text_workflow.py` |
+| `src/ai_consultant_bot/` | `admin.py`, `storage.py`, `web.py`, `model_sandbox.py`, `panel.py`, `model_sandbox_panel.py` |
+| `tests/` | `test_sales_integration.py` (новый), `test_decision.py`, `test_panel.py`, `test_sales_specialist.py`, `test_text_workflow.py` |
+| `docs/` | `ARCHITECTURE.md`, `ADMIN_PANEL.md`, `ROADMAP.md`, `IMPLEMENTATION_PROGRESS.md` |
 
-MockTransport проверяет собственный prompt Sales и неизменный Legacy prompt,
-профили нормализации, один Chat Completions запрос, общий контракт, частичную заявку,
-исправление типа и размеров, set/append, отзыв телефона и последующий добровольный
-контакт, некорректный телефон и сохранение других обновлений. Проверены отклонение
-невалидных payload/цитат/порядка шагов, Usage при успехе и ошибках парсинга/HTTP/timeout,
-безопасность ошибок, распространение отмены и исключение Sales из production factory.
-Целевые проверки Sales, Legacy, AI Core, парсера, нормализации и Usage:
-**400 passed in 18.16s** на Windows, Python 3.13.18. Ruff lint и format-check
-семи затронутых Python-файлов и `git diff --check` прошли. Итоговый полный
-`mise run test`: **1191 passed in 130.89s**, без предупреждений pytest.
+Новые интеграционные проверки: **24 passed in 6.75s**. Итоговый полный
+`mise run test`: **1215 passed in 130.50s**, без предупреждений pytest, Windows,
+Python 3.13.18. В полном прогоне также проверен HTTP 409 при ошибке Sales или
+несогласованном результате Composer: без ответа/состояния диалога, с Usage вызова.
+Ruff lint и format-check всех 15 затронутых Python-файлов прошли.
 
-Первый полный прогон дал 1190 passed и один timeout существующего Streamlit AppTest
-при первом запуске (стандартные 3 секунды). Уменьшены накладные расходы временного
-аудита файлов, код проекта и timeout теста не менялись. Упавший сценарий отдельно
-прошёл (1 passed), затем повторный полный прогон завершился успешно.
+MockTransport/ASGI проверяют маршруты и граничные пороги, однократное выполнение
+Sales, прежний порядок Knowledge/Support, нормализацию категории, дополнение и
+исправление размеров, бюджет и срок, отзыв данных, отказ от телефона и последующий
+добровольный контакт. Проверены сохранение истории, частичного Lead и вывод Usage
+через headless Streamlit AppTest. Самостоятельная production factory по-прежнему
+регистрирует только Legacy. Сравнение с HEAD подтвердило неизменность `SCHEMA`
+и Legacy `SYSTEM_PROMPT`; `processing.py`, `legacy.py`, `sales.py`, Knowledge,
+Support, коннекторы, README и зависимости не менялись.
 
-Проверки используют временный test-plugin: запрет реальных соединений AnyIO/HTTPX,
-чтения проектных `.env` и SQLite вне временного каталога, включая file URI.
-Настройки/секреты процесса очищены, каталоги pytest/uv/mise изолированы. Для mise
-выбрана только проектная `mise.toml`, глобальная и системная конфигурации пустые,
-hooks отключены; пользовательская `mise.local.toml` не менялась и не загружалась.
-Зависимости и инструменты не устанавливались, `uv.lock` не менялся.
+Проверки использовали временный test-plugin: запрет реальной сети AnyIO/HTTPX,
+чтения проектных `.env`, рабочих data/logs/knowledge_base и SQLite вне временного
+каталога (включая file URI). Настройки и секреты процесса очищены; каталоги
+pytest/uv/mise изолированы. Для mise загружалась только проектная `mise.toml`,
+глобальная и системная конфигурации пустые, hooks отключены. Пользовательская
+`mise.local.toml` не загружалась и не менялась. Инструменты и зависимости
+не устанавливались, `uv.lock` не менялся.
 
-Границы: Sales не зарегистрирован в Decision routing, `WORKFLOWS`, production factory
-и фабрике тестового чата. Production routing, Decision thresholds, Knowledge/Support,
-`SYSTEM_PROMPT` Legacy, семь полей `Lead`, SQLite schema, настройки, UI, коннекторы
-и зависимости не менялись. Частичная заявка остаётся набором обновлений, а не
-заменой сохранённого Lead. Реальные внешние API, браузер и macOS/Linux не проверялись.
-Соблюдение реальной LLM диалоговой стратегии требует отдельной приёмки;
-MockTransport не подтверждает семантическое качество ответов. Изменения локальные,
-staging, commit, push и fetch не выполнялись. Следующий этап — отдельное подключение
-Sales к Decision routing по [дорожной карте](ROADMAP.md).
+Границы: Sales подключён только через тестовый Workflow, общий для ModelDialogue
+панели и существующего CLI; новый CLI не добавлялся. Production routing, SQLite
+schema, Telegram и Bitrix24 не менялись. Реальные платные LLM-вызовы и браузерные
+диалоги не выполнялись; macOS/Linux не проверялись. MockTransport подтверждает
+контракты и обработку синтетических ответов, но не реальное качество классификации,
+работы с возражениями и соблюдения Sales-инструкции. Следующий шаг — отдельная
+приёмка реальных диалогов по [дорожной карте](ROADMAP.md).
+Изменения локальные; staging, commit, push и fetch не выполнялись.
 
 ## Предыдущий этап: точность процедур и контекст Support K03/K05.2
 

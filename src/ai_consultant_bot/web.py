@@ -156,6 +156,7 @@ def create_app(
                 "decision_policy",
                 "knowledge_query_planner_prompt",
                 "support_system_prompt",
+                "sales_system_prompt",
             }
             or any(
                 (
@@ -235,6 +236,7 @@ def create_app(
             test_settings,
             knowledge=request.app.state.knowledge.documents,
             support_system_prompt=selected["support_system_prompt"],
+            sales_system_prompt=selected["sales_system_prompt"],
             decision_policy=selected["decision_policy"],
             knowledge_query_planner_prompt=selected["knowledge_query_planner_prompt"],
         )

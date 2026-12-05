@@ -87,7 +87,7 @@ Staging по умолчанию блокирует и тестовые запр�
 и подсказок `legacy.create_orchestrator()` всегда собирает Legacy Router с одним
 специалистом. Для административного тестового чата и CLI `model-test` используется
 отдельная фабрика `text_workflow.create_text_orchestrator()`: Jev через Decisions API определяет
-Knowledge → Support либо Legacy по смыслу обращения с учётом истории. Переключения по
+Knowledge → Support, Sales либо Legacy по смыслу обращения с учётом истории. Переключения по
 глобальному окружению нет; новый Workflow не включён в клиентской обработке.
 
 ```mermaid
@@ -99,7 +99,9 @@ flowchart TD
     Decision --> Router[TextWorkflowRouter: allowlist]
     Router -->|Информационный или сервисный вопрос| Knowledge[Knowledge Specialist: Query Planner + Retrieval]
     Knowledge --> Support[Support Specialist]
-    Router -->|Продажи, смешанный или неясный запрос| Legacy
+    Router -->|Продажный запрос| Sales[Sales Specialist]
+    Router -->|Товарный, смешанный, неясный запрос или недопуск| Legacy
+    Sales --> Composer
     Support --> Composer[Response Composer]
     Legacy --> Composer
     Composer --> Validator[Response Validator]
@@ -113,10 +115,10 @@ flowchart TD
 | `decision.py` | Минимальный очищенный state, один Decisions-вызов, пороги и allowlist, операционный Legacy fallback и безопасные внутренние ошибки |
 | `routing.py` | `LegacyAgentRouter`, allowlist Workflow и Python `TextWorkflowRouter` по типизированному решению |
 | `legacy.py` | Общий механизм консультации с параметрами prompt/profile, прежние defaults Legacy, фабрика production |
-| `sales.py` | Самостоятельная Sales-инструкция и `SalesSpecialist`, автономный вызов без подключения к маршрутам |
+| `sales.py` | Самостоятельная Sales-инструкция, её валидация и `SalesSpecialist` с Sales-нормализацией Lead |
 | `knowledge.py` | Интерфейс `KnowledgeRetriever`, локальный лексический backend и Knowledge Specialist |
 | `support.py` | Настраиваемая сервисная инструкция, один вызов существующего `complete()`, строгий разбор JSON |
-| `text_workflow.py` | Сборка Decision Layer, трёх специалистов и Router только для тестирования |
+| `text_workflow.py` | Сборка Decision Layer, четырёх специалистов и Router только для тестирования |
 | `query_planner.py` | Chat Completions, строгий план поиска внутри Knowledge, fallback по исходному тексту |
 | `../decisions.py` | Типизированные запросы и проверка ответов Decisions API, usage |
 | `structured.py` | Отклонение повторных JSON-ключей Query Planner и Support |
@@ -178,7 +180,7 @@ HTTP-статус и `definitely_not_sent`; отмена распростран�
 Production сохраняет прежний однократный `record_api_call()`; тестовые запросы
 не создают записей статистики в клиентской БД.
 
-### Sales Specialist без маршрутизации
+### Sales Specialist в тестовом Workflow
 
 `SalesSpecialist` в `sales.py` использует собственный `DEFAULT_SALES_SYSTEM_PROMPT`:
 квалифицирует потребность, работает с возражениями и стремится получить телефон
@@ -187,8 +189,8 @@ Production сохраняет прежний однократный `record_api_
 данные, отказ и завершение разговора не требуют продолжения анкеты. При отказе
 от телефона инструкция запрещает повторять просьбу, пока отказ есть в доступной
 истории, и предлагает приглашение в салон с фактами только из knowledge.
-Подбор и характеристики конкретных моделей остаются за Legacy до отдельного
-Decision routing; Sales не выполняет передачу и не обещает действий.
+Подбор и характеристики конкретных моделей (`product`) остаются за Legacy;
+Sales не выполняет передачу и не обещает действий.
 
 Sales переиспользует `LegacyConsultationAgent` с явными параметрами `system_prompt`
 и `normalization_profile="sales"`. Один вызов выполняет один Chat Completions запрос
@@ -199,11 +201,19 @@ Sales переиспользует `LegacyConsultationAgent` с явными п�
 расширения Legacy для оплаты и ambiguous в Sales не передаются.
 
 `validate_sales_prompt()` проверяет непустую строку до 12 000 символов и убирает
-пробелы по краям. Override доступен только параметром конструктора Python.
-Sales можно явно зарегистрировать под ID `sales` и выполнить в автономном
-одноступенчатом плане через Runtime → Composer → Validator. Этот план не добавлен
-в `WORKFLOWS`, Decision Layer, фабрики production или тестового чата.
-Настроек Sales в SQLite и панели нет. Отдельная приёмка реальной модели ещё нужна:
+пробелы по краям. `sales_system_prompt` редактируется в существующей форме настроек
+панели и сохраняется ключом в таблице `settings`, без изменения SQLite schema.
+При отсутствии ключа используется `DEFAULT_SALES_SYSTEM_PROMPT`; сохранённый текст
+переживает перезапуск backend и передаётся в следующий запрос тестового чата.
+Все поля настроек проверяются до записи и сохраняются одной транзакцией.
+
+Тестовая фабрика регистрирует Sales под ID `sales`. Одноступенчатый `SALES_PLAN`
+включён в `WORKFLOWS` и выполняется через существующие Runtime → Composer → Validator.
+Один запрос тестового чата требует Decision и одного Sales completion; отдельного
+LLM-вызова для выбора Workflow нет. `ModelDialogue` применяет только проверенные
+частичные обновления и отзывы Lead, затем добавляет ответ в history.
+Production `create_orchestrator()` сохраняет исключительно Legacy.
+Отдельная приёмка реальной модели ещё нужна:
 MockTransport проверяет контекст, парсинг и контракты, но не соблюдение LLM
 диалоговой стратегии и смысловых границ инструкции.
 
@@ -276,8 +286,9 @@ Chat Completions остаётся в `complete()` для Legacy, Planner и Supp
 дивана и отдельный вопрос об адресе салона — самостоятельные намерения.
 Определения Noul передаются в каждом Decisions request также при пользовательской Policy.
 `apply_decision_thresholds()` содержит все пороговые решения. `company_information`
-и `service` допускают `knowledge_support`; остальные категории идут в
-`legacy_consultation`. Уточнение или несколько намерений при Noul >= 0.5,
+и `service` допускают `knowledge_support`, `sales` — одноступенчатый `sales`;
+`product`, `mixed` и `ambiguous` идут в `legacy_consultation`.
+Уточнение или несколько намерений при Noul >= 0.5,
 недостаточная уверенность и вероятность ambiguous >= 0.5 оставляют Legacy.
 `decision_min_confidence` по умолчанию 0.80, диапазон [0, 1]. Используется Choice
 confidence Jev; при его отсутствии из полного проверенного распределения вычисляется
@@ -314,7 +325,7 @@ input/output tokens, `cost_usd` и `generation_id`; все поля необяз
 
 `DecisionResult.usage`, `QueryPlan.usage` и `AgentResult.usage` передают единый
 контракт. Planner передаёт его через Knowledge, даже при переходе на исходный
-текст. Support и Legacy сохраняют его в FAILED-результате при ошибке парсинга.
+текст. Support, Sales и Legacy сохраняют его в FAILED-результате при ошибке парсинга.
 Decision извлекает Usage из ответа до проверки answers и сохраняет при fallback.
 Отсутствующий Usage обозначается `None`, предпринятый вызов без метаданных —
 пустым `ModelUsage`. Эти поля не меняют бизнес-выходы и не сохраняются в диалоге.
@@ -362,18 +373,19 @@ USD берётся непосредственно из числового `usage
 reason_code, типизированный кортеж `routing_reasons` (`RoutingReason`) и пустые
 knowledge_queries: Jev не генерирует строки поиска. `reason_code` сохраняет прежний
 смысл и не заменяется причинами выбора Workflow.
-`TextWorkflowRouter` проверяет контракт и выбирает только один из двух неизменяемых
+`TextWorkflowRouter` проверяет контракт и выбирает только один из трёх неизменяемых
 планов. Произвольные Workflow и идентификаторы специалистов не исполняются.
 
 `apply_decision_thresholds()` вычисляет все ограничения без короткого замыкания:
-маршрут Knowledge доступен только при пустом списке ограничений. Тогда возвращается
-единственная причина `knowledge_support_eligible`; иначе исполняется Legacy со всеми
+маршруты Knowledge и Sales доступны только при пустом списке ограничений. Тогда возвращается
+единственная причина `knowledge_support_eligible` или `sales_eligible`; иначе исполняется Legacy со всеми
 сработавшими причинами. Пороги и формула confidence сохранены.
 
 | Причина | Условие |
 | --- | --- |
 | `knowledge_support_eligible` | Все условия допуска в Knowledge выполнены |
-| `intent_requires_legacy` | Intent отличается от company_information/service |
+| `sales_eligible` | Все условия допуска в Sales выполнены |
+| `intent_requires_legacy` | Intent отличается от company_information/service/sales |
 | `needs_clarification` | Noul уточнения >= 0.5 |
 | `multiple_intents` | Noul нескольких намерений >= 0.5 |
 | `confidence_unavailable` | Нет пригодной оценки confidence |
@@ -425,7 +437,7 @@ Decision не получает `ClientState`, `Lead`, отдельные пол�
 → `[ORDER_ID]`; адрес с маркером улицы/проспекта/переулка/бульвара, названием
 и номером дома, включая явно обозначенные корпус и квартиру → `[ADDRESS]`.
 Город и смысл вопроса сохраняются; очевидные даты не распознаются как телефоны.
-Исходный `AgentRequest` не изменяется: Support и Legacy получают прежние полные данные.
+Исходный `AgentRequest` не изменяется: Support, Sales и Legacy получают прежние полные данные.
 
 Это минимизация, **не полная анонимизация**: неизвестные и склонённые имена,
 непомеченные идентификаторы, нестандартные телефоны и адреса без узнаваемой структуры
@@ -630,9 +642,9 @@ Direct и комментарии одного обращения Umnico объе
 
 Sales Specialist использует явный вызов
 `parse_consultation(..., normalization_profile="sales", known_lead=lead)`.
-По умолчанию используется `"legacy"` с прежним поведением. Production и тестовый
-Workflow не включают Sales-профиль; подключение Sales к маршрутизации пока
-не реализовано. `Lead`, `Consultation`, механизм `save_lead()` и SQLite schema общие.
+По умолчанию используется `"legacy"` с прежним поведением. Тестовый Workflow `sales`
+использует Sales-профиль; production и тестовый маршрут Legacy сохраняют профиль
+`"legacy"`. `Lead`, `Consultation`, механизм `save_lead()` и SQLite schema общие.
 
 После проверки структуры, операций и каждой цитаты по incoming парсер вызывает
 детерминированные функции `sales_normalization.py`. Неподтверждённая цитата по-прежнему

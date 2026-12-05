@@ -460,7 +460,7 @@ def test_sales_cancellation_propagates_through_mock_transport_and_core():
     asyncio.run(run())
 
 
-def test_production_factory_and_workflow_allowlist_still_exclude_sales():
+def test_production_factory_still_excludes_sales_while_test_allowlist_includes_it():
     calls = []
 
     def handler(http_request):
@@ -484,4 +484,4 @@ def test_production_factory_and_workflow_allowlist_still_exclude_sales():
             "content"
         ]
     )
-    assert set(WORKFLOWS) == {LEGACY_CONSULTATION, "knowledge_support"}
+    assert set(WORKFLOWS) == {LEGACY_CONSULTATION, "knowledge_support", "sales"}

@@ -177,6 +177,7 @@ def set_setting(connection: sqlite3.Connection, key: str, value: str) -> None:
         "decision_max_tokens",
         "decision_system_prompt",
         "support_system_prompt",
+        "sales_system_prompt",
     }:
         raise ValueError("Unsupported persistent setting")
     if not value.strip() and key not in {"decision_model", "support_model"}:

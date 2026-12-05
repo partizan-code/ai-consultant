@@ -22,6 +22,7 @@ AGENT_STAGE_LABELS = {
     "routing": "Выбор маршрута (Router)",
     "knowledge": "Поиск источников (Knowledge)",
     "support": "Ответ по источникам (Support)",
+    "sales": "Продажная консультация (Sales)",
     "legacy_consultation": "Консультация (Legacy)",
     "composition": "Сборка ответа (Composer)",
     "validation": "Проверка ответа (Validator)",
@@ -41,6 +42,7 @@ LLM_STAGE_LABELS = {
     "decision": "Decision",
     "query_planner": "Query Planner",
     "support": "Support",
+    "sales": "Sales",
     "legacy_consultation": "Legacy",
 }
 USAGE_STATUS_LABELS = {
@@ -126,9 +128,10 @@ def show_agent_work(trace: dict | None) -> None:
         st.caption("Использованные источники")
         for source in trace["sources"]:
             st.text(f"{source['source']} · {source['evidence_id']}")
-        if trace["workflow_id"] == "legacy_consultation":
+        if trace["workflow_id"] in ("legacy_consultation", "sales"):
+            specialist = LLM_STAGE_LABELS[trace["workflow_id"]]
             st.caption(
-                "Legacy не отмечает использованные фрагменты. "
+                f"{specialist} не отмечает использованные фрагменты. "
                 "Документы, переданные в контекст консультации:"
             )
             for source in trace["context_sources"]:

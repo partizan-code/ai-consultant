@@ -22,6 +22,7 @@ from ai_consultant_bot.ai_core.query_planner import (
     DEFAULT_KNOWLEDGE_QUERY_PLANNER_PROMPT,
     validate_query_planner_prompt,
 )
+from ai_consultant_bot.ai_core.sales import DEFAULT_SALES_SYSTEM_PROMPT, validate_sales_prompt
 from ai_consultant_bot.ai_core.sandbox_diagnostics import RetrievalDiagnostics
 from ai_consultant_bot.ai_core.support import DEFAULT_SUPPORT_SYSTEM_PROMPT, validate_support_prompt
 from ai_consultant_bot.ai_core.text_workflow import create_text_orchestrator
@@ -67,9 +68,11 @@ class ModelDialogue:
         support_system_prompt: str = DEFAULT_SUPPORT_SYSTEM_PROMPT,
         decision_policy: str = DEFAULT_DECISION_POLICY,
         knowledge_query_planner_prompt: str = DEFAULT_KNOWLEDGE_QUERY_PLANNER_PROMPT,
+        sales_system_prompt: str = DEFAULT_SALES_SYSTEM_PROMPT,
     ) -> None:
         self.settings = settings
         self.support_system_prompt = validate_support_prompt(support_system_prompt)
+        self.sales_system_prompt = validate_sales_prompt(sales_system_prompt)
         self.decision_policy = validate_decision_policy(decision_policy)
         self.knowledge_query_planner_prompt = validate_query_planner_prompt(
             knowledge_query_planner_prompt
@@ -198,6 +201,7 @@ class ModelDialogue:
             self.support_system_prompt,
             self.decision_policy,
             self.knowledge_query_planner_prompt,
+            sales_system_prompt=self.sales_system_prompt,
             diagnostics_sink=diagnostics_sink,
         ).run(request)
         if self.state() != before:
