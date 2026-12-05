@@ -33,6 +33,7 @@ class OrchestrationError(APIError):
     ) -> None:
         super().__init__(service, code, status_code, definitely_not_sent=definitely_not_sent)
         self.completion_received = completion_received
+        self.usage_trace: dict | None = None
 
 
 class ResponseComposer:

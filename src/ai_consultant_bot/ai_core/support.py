@@ -17,7 +17,7 @@ from ai_consultant_bot.ai_core.routing import KNOWLEDGE
 from ai_consultant_bot.ai_core.structured import unique_object
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
-from ai_consultant_bot.openrouter import ChatMessage, OpenRouterClient
+from ai_consultant_bot.openrouter import ChatMessage, CompletionAPIError, OpenRouterClient
 
 SUPPORT_PROMPT_MAX_CHARS = 12_000
 DEFAULT_SUPPORT_SYSTEM_PROMPT = """Ты Лейла, виртуальная консультантка LEX'S по сервисным вопросам.
@@ -207,8 +207,9 @@ class SupportSpecialist:
                 AgentStatus.FAILED, error=AgentError("ai_core", "missing_knowledge_result")
             )
         completion_received = False
+        usage = None
         try:
-            raw = await self._client.complete(
+            completion = await self._client.complete_with_usage(
                 build_support_prompt(
                     request,
                     knowledge,
@@ -218,13 +219,21 @@ class SupportSpecialist:
                 model=self._settings.support_model or request.metadata.model,
             )
             completion_received = True
-            output = parse_support(raw, knowledge, self._settings.consultation_reply_max_chars)
+            usage = completion.usage
+            output = parse_support(
+                completion.text, knowledge, self._settings.consultation_reply_max_chars
+            )
         except APIError as error:
+            if isinstance(error, CompletionAPIError):
+                usage = error.usage
             return AgentResult(
                 AgentStatus.FAILED,
                 error=AgentError(
                     error.service, error.code, error.status_code, error.definitely_not_sent
                 ),
                 completion_received=completion_received,
+                usage=usage,
             )
-        return AgentResult(SUPPORT_STATUSES[output.kind], output, completion_received=True)
+        return AgentResult(
+            SUPPORT_STATUSES[output.kind], output, completion_received=True, usage=usage
+        )

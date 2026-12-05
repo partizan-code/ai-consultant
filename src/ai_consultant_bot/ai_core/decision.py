@@ -29,6 +29,7 @@ from ai_consultant_bot.decisions import (
     choice_confidence,
     parse_decisions_response,
 )
+from ai_consultant_bot.model_usage import ModelUsage, extract_model_usage
 from ai_consultant_bot.openrouter import OpenRouterClient
 from ai_consultant_bot.storage import Lead
 
@@ -238,6 +239,7 @@ class DecisionRouter:
         model = self._settings.decision_api_model
         error_code = None
         response = None
+        usage = None
         confidence = None
         stage = "context"
         try:
@@ -246,6 +248,7 @@ class DecisionRouter:
             async with asyncio.timeout(self._settings.decision_timeout):
                 raw = await self._client.decisions(payload)
                 received = True
+            usage = extract_model_usage(raw, decisions=True)
             stage = "parsing"
             response = parse_decisions_response(raw, payload.questions)
             decision, confidence = apply_decision_thresholds(
@@ -254,8 +257,14 @@ class DecisionRouter:
             if decision.reason_code == "decision_error":
                 error_code = "decision_refusal"
         except TimeoutError:
+            usage = ModelUsage()
             error_code = "decision_timeout"
         except APIError as error:
+            if usage is None and error.code not in {
+                "missing_or_invalid_api_key",
+                "external_api_disabled",
+            }:
+                usage = ModelUsage()
             received = received or bool(getattr(error, "completion_received", False))
             error_code = (
                 "invalid_routing_decision"
@@ -263,6 +272,7 @@ class DecisionRouter:
                 else "decision_provider_error"
             )
         except httpx.HTTPError:
+            usage = ModelUsage()
             error_code = "decision_provider_error"
         except Exception as error:
             logger.bind(
@@ -288,4 +298,4 @@ class DecisionRouter:
             round((monotonic() - started) * 1000),
             error_code or "success",
         )
-        return DecisionResult(decision, received, error_code, response, confidence)
+        return DecisionResult(decision, received, error_code, response, confidence, usage)

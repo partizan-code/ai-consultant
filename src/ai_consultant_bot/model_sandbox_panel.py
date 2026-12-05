@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from uuid import uuid4
 
 import streamlit as st
@@ -36,6 +37,56 @@ QUERY_PLANNER_STATUS_LABELS = {
     "planned": "Поисковые запросы подготовлены",
     "original_text_fallback": "Использованы исходное очищенное сообщение и история",
 }
+LLM_STAGE_LABELS = {
+    "decision": "Decision",
+    "query_planner": "Query Planner",
+    "support": "Support",
+    "legacy_consultation": "Legacy",
+}
+USAGE_STATUS_LABELS = {
+    "available": "Доступен",
+    "partial": "Частичный",
+    "unavailable": "Недоступен",
+}
+
+
+def _usd(value: float) -> str:
+    # Significant digits preserve even sub-nanodollar costs and real zero values.
+    return format(Decimal(f"{value:.12g}"), "f")
+
+
+def show_llm_usage(trace: dict) -> None:
+    calls, summary = trace.get("llm_calls"), trace.get("usage_summary")
+    if calls is None or summary is None:
+        return
+    st.caption("Расходы LLM по этапам (USD)")
+    st.table(
+        [
+            {
+                "Этап": LLM_STAGE_LABELS.get(call["stage"], call["stage"]),
+                "Модель": call["model"] if call["model"] is not None else "—",
+                "Provider": call["provider"] if call["provider"] is not None else "—",
+                "Input": str(call["input_tokens"]) if call["input_tokens"] is not None else "—",
+                "Output": str(call["output_tokens"]) if call["output_tokens"] is not None else "—",
+                "USD": _usd(call["cost_usd"]) if call["cost_usd"] is not None else "—",
+                "Usage": USAGE_STATUS_LABELS[call["usage_status"]],
+            }
+            for call in calls
+        ]
+    )
+    if summary["cost_complete"]:
+        st.text(f"Общая стоимость: ${_usd(summary['total_cost_usd'])} USD")
+    else:
+        missing = ", ".join(
+            LLM_STAGE_LABELS.get(stage, stage) for stage in summary["missing_cost_stages"]
+        )
+        st.text(
+            f"Известная стоимость: ${_usd(summary['known_cost_usd'])} USD. "
+            f"Итог неполный — стоимость {missing} недоступна."
+        )
+    for key, label in (("total_input_tokens", "Входные"), ("total_output_tokens", "Выходные")):
+        value = summary[key]
+        st.text(f"{label} токены всего: {value if value is not None else 'недоступно'}")
 
 
 def show_agent_work(trace: dict | None) -> None:
@@ -59,14 +110,12 @@ def show_agent_work(trace: dict | None) -> None:
                 ("workflow", "Workflow"),
                 ("reason_code", "Код намерения"),
                 ("error_code", "Ошибка Decision"),
-                ("cost", "Стоимость OpenRouter (credits)"),
-                ("input_tokens", "Входные токены"),
-                ("output_tokens", "Выходные токены"),
             ):
                 if decision.get(key) is not None:
                     st.text(f"{label}: {decision[key]}")
             if decision.get("routing_reasons"):
                 st.text("Причина маршрутизации: " + ", ".join(decision["routing_reasons"]))
+        show_llm_usage(trace)
         for index, step in enumerate(trace["steps"], start=1):
             label = AGENT_STAGE_LABELS.get(step["stage"], step["stage"])
             status = AGENT_STATUS_LABELS.get(step["status"], step["status"])
@@ -232,6 +281,9 @@ def show_test_chat(
                 except PanelError as error:
                     pending_message.empty()
                     st.error(str(error))
+                    if error.usage_trace is not None:
+                        with st.expander("Работа агентов", expanded=False):
+                            show_llm_usage(error.usage_trace)
                     return
                 if (
                     st.session_state["test_chat_revision"] != revision

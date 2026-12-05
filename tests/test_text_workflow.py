@@ -55,7 +55,8 @@ from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.knowledge import KnowledgeDocument
 from ai_consultant_bot.model_sandbox import ModelDialogue
-from ai_consultant_bot.openrouter import OpenRouterClient
+from ai_consultant_bot.model_usage import ModelUsage
+from ai_consultant_bot.openrouter import CompletionResult, OpenRouterClient
 from ai_consultant_bot.storage import Lead
 from tests.decision_fixtures import (
     decision_completion,
@@ -701,16 +702,16 @@ def test_failed_knowledge_stops_before_support_and_preserves_safe_error():
 def test_empty_knowledge_does_not_stop_workflow(kind):
     client = AsyncMock(spec=OpenRouterClient)
     client.decisions.return_value = decision_response_data()
-    client.complete.side_effect = [
-        json.dumps({"knowledge_queries": ["доставка"]}),
-        support_json(kind=kind, reply="Не хватает данных."),
+    client.complete_with_usage.side_effect = [
+        CompletionResult(json.dumps({"knowledge_queries": ["доставка"]}), ModelUsage()),
+        CompletionResult(support_json(kind=kind, reply="Не хватает данных."), ModelUsage()),
     ]
     request = replace(request_data(), business=replace(request_data().business, knowledge=()))
     result = asyncio.run(create_text_orchestrator(Settings(), client).run(request))
     assert result.text == "Не хватает данных."
     assert result.output.kind.value == kind
     assert result.evidence == ()
-    assert client.complete.await_count == 2
+    assert client.complete_with_usage.await_count == 2
 
 
 @pytest.mark.parametrize("failure", ["format", "provider", "unknown_evidence"])
@@ -718,14 +719,16 @@ def test_support_errors_reject_reply_and_account_for_completion(failure):
     client = AsyncMock(spec=OpenRouterClient)
     client.decisions.return_value = decision_response_data()
     if failure == "provider":
-        client.complete.side_effect = [
-            json.dumps({"knowledge_queries": ["доставка"]}),
+        client.complete_with_usage.side_effect = [
+            CompletionResult(json.dumps({"knowledge_queries": ["доставка"]}), ModelUsage()),
             APIError("openrouter", "http_error", 429, definitely_not_sent=True),
         ]
     else:
-        client.complete.side_effect = [
-            json.dumps({"knowledge_queries": ["доставка"]}),
-            "bad-json" if failure == "format" else support_json(["unknown"]),
+        client.complete_with_usage.side_effect = [
+            CompletionResult(json.dumps({"knowledge_queries": ["доставка"]}), ModelUsage()),
+            CompletionResult(
+                "bad-json" if failure == "format" else support_json(["unknown"]), ModelUsage()
+            ),
         ]
     with pytest.raises(APIError) as captured:
         asyncio.run(create_text_orchestrator(Settings(), client).run(request_data()))
@@ -742,7 +745,7 @@ def test_support_requires_previous_knowledge_without_calling_model():
     result = asyncio.run(SupportSpecialist(Settings(), client).execute(request_data()))
     assert result.status is AgentStatus.FAILED
     assert result.error.code == "missing_knowledge_result"
-    client.complete.assert_not_awaited()
+    client.complete_with_usage.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -780,12 +783,14 @@ def test_final_validator_rejects_tampered_support_response(mutation):
 def test_production_factory_keeps_service_questions_on_legacy():
     client = AsyncMock(spec=OpenRouterClient)
     client.decisions.return_value = decision_response_data()
-    client.complete.return_value = '{"reply":"Legacy ответ", "lead":{}}'
+    client.complete_with_usage.return_value = CompletionResult(
+        '{"reply":"Legacy ответ", "lead":{}}', ModelUsage()
+    )
     result = asyncio.run(create_orchestrator(Settings(), client).run(request_data()))
     assert result.agent_id == LEGACY_CONSULTATION
     client.decisions.assert_not_awaited()
     assert result.consultation.reply == "Legacy ответ"
-    assert len(client.complete.call_args.args[0]) == 3
+    assert len(client.complete_with_usage.call_args.args[0]) == 3
 
 
 @pytest.mark.parametrize(
@@ -819,9 +824,11 @@ def test_model_dialogue_support_preserves_lead_and_session_and_resets_cleanly(tm
     before = dialogue.state()
     client = AsyncMock(spec=OpenRouterClient)
     client.decisions.return_value = decision_response_data()
-    client.complete.side_effect = [
-        json.dumps({"knowledge_queries": ["доставка"]}),
-        support_json(kind="clarification", reply="Уточните место доставки?"),
+    client.complete_with_usage.side_effect = [
+        CompletionResult(json.dumps({"knowledge_queries": ["доставка"]}), ModelUsage()),
+        CompletionResult(
+            support_json(kind="clarification", reply="Уточните место доставки?"), ModelUsage()
+        ),
     ]
     asyncio.run(dialogue.reply("Какие условия доставки?", client))
     assert dialogue.lead == Lead(city="Минск", phone="synthetic-phone")
@@ -846,12 +853,16 @@ def test_reset_during_generation_discards_late_result(tmp_path):
             async def decisions(self, request):
                 return decision_response_data()
 
-            async def complete(self, messages, *, model, max_tokens=None):
+            async def complete_with_usage(self, messages, *, model, max_tokens=None):
                 if "knowledge_queries" in messages[0]["content"]:
-                    return json.dumps({"knowledge_queries": ["гарантия"]})
+                    return CompletionResult(
+                        json.dumps({"knowledge_queries": ["гарантия"]}), ModelUsage()
+                    )
                 started.set()
                 await release.wait()
-                return support_json(kind="insufficient_information", reply="Нет данных.")
+                return CompletionResult(
+                    support_json(kind="insufficient_information", reply="Нет данных."), ModelUsage()
+                )
 
         task = asyncio.create_task(dialogue.reply("Какая гарантия?", Client()))
         await started.wait()

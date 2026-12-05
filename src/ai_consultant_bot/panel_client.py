@@ -12,6 +12,10 @@ from ai_consultant_bot.config import Settings
 class PanelError(Exception):
     """Safe display text, without HTTP headers, tokens or response bodies."""
 
+    def __init__(self, message: str, *, usage_trace: dict | None = None) -> None:
+        super().__init__(message)
+        self.usage_trace = usage_trace
+
 
 def admin_request(
     settings: Settings,
@@ -54,6 +58,7 @@ def admin_request(
             "результат отправки мог сохраниться на сервере."
         ) from None
     if not response.is_success:
+        usage_trace = None
         messages = {
             400: "Проверьте введённые значения.",
             401: "ADMIN_TOKEN панели и backend не совпадает.",
@@ -101,6 +106,8 @@ def admin_request(
                     "Диагностика типов полей записана в лог backend."
                 )
             if path == "test-chat/reply" and isinstance(error, dict):
+                if isinstance(error.get("usage_trace"), dict):
+                    usage_trace = error["usage_trace"]
                 messages[409] = {
                     "external_api_disabled": "В этом окружении тестовые запросы к модели отключены.",
                     "invalid_consultation_response": (
@@ -113,7 +120,10 @@ def admin_request(
             messages[503] = (
                 "Тест модели недоступен: проверьте настройки backend и отдельный файл ключа."
             )
-        raise PanelError(messages.get(response.status_code, "Запрос backend не выполнен."))
+        raise PanelError(
+            messages.get(response.status_code, "Запрос backend не выполнен."),
+            usage_trace=usage_trace,
+        )
     try:
         result = response.json()
         if not isinstance(result, dict):

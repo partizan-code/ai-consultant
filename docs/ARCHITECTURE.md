@@ -268,6 +268,42 @@ ID и provider также необязательны по схеме API. Usage 
 cost и дополнительные JSON-поля. `DecisionResult.response` хранит проверенные ответы,
 фактическую модель, provider и usage, `confidence` — использованную оценку.
 
+Общий неизменяемый `ModelUsage` (`model_usage.py`) содержит фактические model/provider,
+input/output tokens, `cost_usd` и `generation_id`; все поля необязательны.
+`OpenRouterClient.complete_with_usage()` возвращает `CompletionResult(text, usage)`
+за один Chat Completions запрос с `usage.include = true`. `complete()` сохраняет
+строковый результат и прежние правила проверки ответа. Параметр include оставлен
+явно, хотя текущая [документация OpenRouter](https://openrouter.ai/docs/cookbook/administration/usage-accounting)
+считает его устаревшим и сообщает об автоматическом включении Usage.
+Извлечение метаданных выполняется до разбора бизнес-ответа; `CompletionAPIError`
+сохраняет только разрешённые поля Usage, без сырого ответа. HTTP-ошибка или timeout
+после попытки запроса оставляют пустой `ModelUsage`, а не нулевую стоимость.
+Ошибка до отправки (нет ключа, отключён API) не создаёт запись о вызове.
+
+`DecisionResult.usage`, `QueryPlan.usage` и `AgentResult.usage` передают единый
+контракт. Planner передаёт его через Knowledge, даже при переходе на исходный
+текст. Support и Legacy сохраняют его в FAILED-результате при ошибке парсинга.
+Decision извлекает Usage из ответа до проверки answers и сохраняет при fallback.
+Отсутствующий Usage обозначается `None`, предпринятый вызов без метаданных —
+пустым `ModelUsage`. Эти поля не меняют бизнес-выходы и не сохраняются в диалоге.
+
+`diagnostics.llm_usage_trace()` формирует `llm_calls` и `usage_summary` в текущем
+обращении. Вызов Planner учитывается один раз из результата Knowledge; локальный
+поиск не является LLM-вызовом. Повторный generation ID не суммируется дважды.
+`usage_status` равен `available`, если известны оба числа токенов и стоимость,
+`partial`, если известна часть, и `unavailable`, если неизвестны все три.
+Сводка содержит `known_cost_usd`, `total_cost_usd`, `cost_complete`,
+`missing_cost_stages`, `total_input_tokens`, `total_output_tokens`.
+Точный итог стоимости или токенов доступен только при наличии соответствующего
+поля у всех выполненных вызовов; неизвестное значение остаётся `None`.
+USD берётся непосредственно из числового `usage.cost`, без тарифов и пересчёта.
+Существующий `decision.cost` сохранён для совместимости и повторно не суммируется.
+При ожидаемой ошибке специалиста Orchestrator прикладывает к `OrchestrationError`
+только безопасную сводку `usage_trace`. Она возвращается в HTTP 409 исключительно
+маршрутом `/admin/test-chat/reply` и передаётся через `PanelError` в блок расходов
+панели. Ответ модели, Evidence и state в ошибку не включаются; история и SQLite
+не меняются. ResponseValidator и правила допуска бизнес-ответов сохранены.
+
 Пример **синтетического ответа в формате API**, не результат платного запроса:
 
 ```json

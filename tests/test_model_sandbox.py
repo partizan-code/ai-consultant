@@ -14,7 +14,8 @@ from ai_consultant_bot.ai_core.responses import ResponseComposer
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.model_sandbox import ModelDialogue, load_model_settings
-from ai_consultant_bot.openrouter import OpenRouterClient
+from ai_consultant_bot.model_usage import ModelUsage
+from ai_consultant_bot.openrouter import CompletionResult, OpenRouterClient
 from tests.decision_fixtures import decision_completion, decision_response_data, is_decision
 
 
@@ -211,8 +212,10 @@ def test_core_failure_does_not_change_restored_state(tmp_path, monkeypatch, canc
         async def decisions(self, request):
             return decision_response_data(workflow="legacy_consultation")
 
-        async def complete(self, messages, *, model, max_tokens=None):
-            return '{"reply":"Ответ.","lead":{"city":{"clear":"Забудьте город"}}}'
+        async def complete_with_usage(self, messages, *, model, max_tokens=None):
+            return CompletionResult(
+                '{"reply":"Ответ.","lead":{"city":{"clear":"Забудьте город"}}}', ModelUsage()
+            )
 
     records = []
     sink = logger.add(lambda message: records.append(message.record))

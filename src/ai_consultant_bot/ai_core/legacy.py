@@ -24,7 +24,7 @@ from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.consultation import build_prompt, parse_consultation
 from ai_consultant_bot.knowledge import KnowledgeDocument
-from ai_consultant_bot.openrouter import OpenRouterClient
+from ai_consultant_bot.openrouter import CompletionAPIError, OpenRouterClient
 from ai_consultant_bot.storage import Lead
 
 
@@ -75,8 +75,9 @@ class LegacyConsultationAgent:
     async def execute(self, request: AgentRequest) -> AgentResult:
         history = [{"direction": item.direction, "text": item.text} for item in request.history]
         completion_received = False
+        usage = None
         try:
-            raw = await self._client.complete(
+            completion = await self._client.complete_with_usage(
                 build_prompt(
                     history=history,
                     lead=request.state.lead,
@@ -106,21 +107,26 @@ class LegacyConsultationAgent:
                 model=request.metadata.model,
             )
             completion_received = True
+            usage = completion.usage
             consultation = parse_consultation(
-                raw, history, self._settings, known_lead=request.state.lead
+                completion.text, history, self._settings, known_lead=request.state.lead
             )
         except APIError as error:
+            if isinstance(error, CompletionAPIError):
+                usage = error.usage
             return AgentResult(
                 AgentStatus.FAILED,
                 error=AgentError(
                     error.service, error.code, error.status_code, error.definitely_not_sent
                 ),
                 completion_received=completion_received,
+                usage=usage,
             )
         return AgentResult(
             AgentStatus.SUCCESS,
             output=LegacyConsultationOutput(consultation),
             completion_received=True,
+            usage=usage,
         )
 
 

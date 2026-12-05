@@ -40,7 +40,8 @@ from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.consultation import Consultation, build_prompt
 from ai_consultant_bot.knowledge import KnowledgeDocument
-from ai_consultant_bot.openrouter import OpenRouterClient
+from ai_consultant_bot.model_usage import ModelUsage
+from ai_consultant_bot.openrouter import CompletionResult, OpenRouterClient
 from ai_consultant_bot.storage import Lead
 
 
@@ -295,17 +296,20 @@ def test_validator_enforces_configured_limits_and_required_state() -> None:
 def test_legacy_uses_existing_prompt_parser_and_preserves_lead_operations(request_data) -> None:
     settings = Settings()
     client = AsyncMock(spec=OpenRouterClient)
-    client.complete.return_value = json.dumps(
-        {
-            "reply": "Исходный ответ.",
-            "lead": {"name": "Анна", "city": "Минск", "phone": {"clear": "Забудьте телефон"}},
-        }
+    client.complete_with_usage.return_value = CompletionResult(
+        json.dumps(
+            {
+                "reply": "Исходный ответ.",
+                "lead": {"name": "Анна", "city": "Минск", "phone": {"clear": "Забудьте телефон"}},
+            }
+        ),
+        ModelUsage(),
     )
     result = asyncio.run(create_orchestrator(settings, client).run(request_data))
     assert result.consultation == Consultation(
         "Исходный ответ.", Lead(name="Анна", city="Минск"), ("phone",)
     )
-    client.complete.assert_awaited_once_with(
+    client.complete_with_usage.assert_awaited_once_with(
         build_prompt(
             history=[{"direction": "incoming", "text": request_data.message}],
             lead=request_data.state.lead,
@@ -320,7 +324,9 @@ def test_legacy_uses_existing_prompt_parser_and_preserves_lead_operations(reques
     )
     assert result.completion_received
     # This quote is absent in incoming history; only the existing parser checks evidence.
-    client.complete.return_value = '{"reply":"Ответ.","lead":{"city":"Москва"}}'
+    client.complete_with_usage.return_value = CompletionResult(
+        '{"reply":"Ответ.","lead":{"city":"Москва"}}', ModelUsage()
+    )
     with pytest.raises(APIError, match="invalid_consultation_response") as captured:
         asyncio.run(create_orchestrator(settings, client).run(request_data))
     assert captured.value.completion_received
@@ -329,7 +335,7 @@ def test_legacy_uses_existing_prompt_parser_and_preserves_lead_operations(reques
 
 def test_legacy_preserves_api_error_metadata(request_data) -> None:
     client = AsyncMock(spec=OpenRouterClient)
-    client.complete.side_effect = APIError(
+    client.complete_with_usage.side_effect = APIError(
         "openrouter", "http_error", 429, definitely_not_sent=True
     )
     result = asyncio.run(LegacyConsultationAgent(Settings(), client).execute(request_data))

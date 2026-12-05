@@ -207,7 +207,14 @@ def test_admin_test_chat_rejects_unvalidated_composition(tmp_path, monkeypatch) 
                     json={"text": "Минск", "state": empty_test_state()},
                 )
                 assert response.status_code == 409
-                assert response.json() == {"error_code": "invalid_composed_response"}
+                body = response.json()
+                assert set(body) == {"error_code", "usage_trace"}
+                assert body["error_code"] == "invalid_composed_response"
+                assert [call["stage"] for call in body["usage_trace"]["llm_calls"]] == [
+                    "decision",
+                    "legacy_consultation",
+                ]
+                assert body["usage_trace"]["usage_summary"]["total_cost_usd"] is None
             with open_database(settings.database_path, timeout=1) as db:
                 for table in (
                     "chats",

@@ -25,6 +25,7 @@ from ai_consultant_bot.admin import (
     set_pause,
     update_settings,
 )
+from ai_consultant_bot.ai_core.responses import OrchestrationError
 from ai_consultant_bot.ai_core.sandbox_diagnostics import (
     RetrievalDiagnostics,
     sandbox_workflow_trace,
@@ -118,7 +119,14 @@ def create_app(
     @app.exception_handler(APIError)
     async def api_error(request: Request, error: APIError) -> JSONResponse:
         logger.warning("Операция API не выполнена: {}.", error)
-        return JSONResponse(status_code=409, content={"error_code": error.code})
+        content: dict[str, Any] = {"error_code": error.code}
+        if (
+            request.url.path == "/admin/test-chat/reply"
+            and isinstance(error, OrchestrationError)
+            and error.usage_trace is not None
+        ):
+            content["usage_trace"] = error.usage_trace
+        return JSONResponse(status_code=409, content=content)
 
     @app.exception_handler(sqlite3.Error)
     async def database_error(request: Request, error: sqlite3.Error) -> JSONResponse:

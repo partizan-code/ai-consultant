@@ -260,12 +260,36 @@ def test_test_chat_reset_clears_draft_history_lead_and_does_not_replay(
     assert all(method == "GET" for method, _, _ in backend.calls)
 
 
+@pytest.mark.parametrize("with_usage", [False, True])
 def test_test_chat_backend_failure_keeps_draft_and_dialogue(
     backend: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
+    with_usage: bool,
 ) -> None:
+    from ai_consultant_bot.ai_core.contracts import AgentError, AgentResult, AgentStatus, StepResult
+    from ai_consultant_bot.ai_core.diagnostics import llm_usage_trace
+    from ai_consultant_bot.model_usage import ModelUsage
+
+    trace = (
+        llm_usage_trace(
+            None,
+            (
+                StepResult(
+                    "support",
+                    AgentResult(
+                        AgentStatus.FAILED,
+                        error=AgentError("openrouter", "http_error"),
+                        usage=ModelUsage(),
+                    ),
+                ),
+            ),
+        )
+        if with_usage
+        else None
+    )
+
     def failed_reply(*args, **kwargs):
-        raise PanelError("Тестовый ответ недоступен")
+        raise PanelError("Тестовый ответ недоступен", usage_trace=trace)
 
     monkeypatch.setattr("ai_consultant_bot.model_sandbox_panel.admin_request", failed_reply)
     app = panel()
@@ -275,6 +299,14 @@ def test_test_chat_backend_failure_keeps_draft_and_dialogue(
     assert not app.exception and app.error[0].value == "Тестовый ответ недоступен"
     assert app.text_area[0].value == "Минск" and not app.chat_message
     assert app.session_state["test_chat_state"]["history"] == []
+    if with_usage:
+        assert len(app.table) == 1
+        assert app.table[0].value.iloc[0]["USD"] == "—"
+        assert any(
+            "Итог неполный — стоимость Support недоступна." in text.value for text in app.text
+        )
+    else:
+        assert not app.table
 
 
 @pytest.mark.parametrize(

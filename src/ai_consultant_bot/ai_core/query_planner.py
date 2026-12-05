@@ -13,7 +13,8 @@ from ai_consultant_bot.ai_core.routing import MAX_KNOWLEDGE_QUERIES, MAX_QUERY_C
 from ai_consultant_bot.ai_core.structured import unique_object
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
-from ai_consultant_bot.openrouter import OpenRouterClient
+from ai_consultant_bot.model_usage import ModelUsage
+from ai_consultant_bot.openrouter import CompletionAPIError, OpenRouterClient
 
 QUERY_PLANNER_PROMPT_MAX_CHARS = 12_000
 DEFAULT_KNOWLEDGE_QUERY_PLANNER_PROMPT = """Подготовь поисковые запросы для базы знаний.
@@ -77,6 +78,7 @@ class QueryPlan:
     queries: tuple[str, ...]
     completion_received: bool
     status: QueryPlannerStatus
+    usage: ModelUsage | None = None
 
 
 class KnowledgeQueryPlanner:
@@ -92,12 +94,13 @@ class KnowledgeQueryPlanner:
 
     async def plan(self, request: AgentRequest) -> QueryPlan:
         received = False
+        usage = None
         status = QueryPlannerStatus.PLANNED
         stage = "context"
         try:
             context = prepare_decision_context(request)
             stage = "completion"
-            raw = await self._client.complete(
+            completion = await self._client.complete_with_usage(
                 [
                     {
                         "role": "system",
@@ -113,11 +116,14 @@ class KnowledgeQueryPlanner:
                 model=self._settings.support_model or request.metadata.model,
             )
             received = True
+            usage = completion.usage
             stage = "parsing"
-            queries = parse_queries(raw)
+            queries = parse_queries(completion.text)
         except (APIError, httpx.HTTPError, TimeoutError) as error:
             status = QueryPlannerStatus.ORIGINAL_TEXT_FALLBACK
             if isinstance(error, APIError):
+                if isinstance(error, CompletionAPIError):
+                    usage = error.usage
                 received = (
                     received
                     or error.code == "invalid_completion_response"
@@ -153,4 +159,4 @@ class KnowledgeQueryPlanner:
             raise OrchestrationError(
                 "ai_core", "query_planner_internal_error", completion_received=received
             ) from None
-        return QueryPlan(queries, received, status)
+        return QueryPlan(queries, received, status, usage)

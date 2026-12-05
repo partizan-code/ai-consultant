@@ -12,6 +12,7 @@ from typing import Literal, Protocol
 from ai_consultant_bot.consultation import Consultation
 from ai_consultant_bot.decisions import DecisionsResponse
 from ai_consultant_bot.knowledge import KnowledgeDocument
+from ai_consultant_bot.model_usage import ModelUsage
 from ai_consultant_bot.storage import Lead
 
 type PostField = Literal["post_url", "post_description", "post_owner"]
@@ -90,6 +91,7 @@ class DecisionResult:
     error_code: str | None = None
     response: DecisionsResponse | None = None
     confidence: float | None = None
+    usage: ModelUsage | None = None
 
 
 @dataclass(frozen=True)
@@ -173,6 +175,7 @@ class AgentResult:
     error: AgentError | None = None
     # Distinguish an HTTP failure from a rejected HTTP 200 completion for accounting.
     completion_received: bool = False
+    usage: ModelUsage | None = None
 
     @property
     def consultation(self) -> Consultation | None:

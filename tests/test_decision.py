@@ -35,7 +35,8 @@ from ai_consultant_bot.decisions import (
 from ai_consultant_bot.knowledge import KnowledgeDocument
 from ai_consultant_bot.model_sandbox import load_model_settings
 from ai_consultant_bot.model_sandbox_panel import empty_test_state
-from ai_consultant_bot.openrouter import OpenRouterClient
+from ai_consultant_bot.model_usage import ModelUsage
+from ai_consultant_bot.openrouter import CompletionResult, OpenRouterClient
 from ai_consultant_bot.storage import Lead, open_database, set_setting
 from ai_consultant_bot.web import create_app
 from tests.decision_fixtures import (
@@ -310,7 +311,7 @@ def test_all_intents_use_only_allowlisted_workflows(intent):
     assert TextWorkflowRouter().route(result.decision) == (
         SUPPORT_PLAN if intent in ("company_information", "service") else LEGACY_PLAN
     )
-    client.complete.assert_not_awaited()
+    client.complete_with_usage.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -543,7 +544,7 @@ def test_internal_errors_preserve_safe_boundary_and_completion(monkeypatch, stag
     assert caught.value.code == "decision_internal_error"
     assert caught.value.completion_received is (stage == "parsing")
     assert "private-exception" not in "".join(records) and "+375290000001" not in "".join(records)
-    client.complete.assert_not_awaited()
+    client.complete_with_usage.assert_not_awaited()
 
 
 def test_deadline_and_cancellation_are_not_retried():
@@ -562,7 +563,7 @@ def test_deadline_and_cancellation_are_not_retried():
         client.decisions.side_effect = asyncio.CancelledError
         with pytest.raises(asyncio.CancelledError):
             await create_text_orchestrator(Settings(), client).run(request_data())
-        client.complete.assert_not_awaited()
+        client.complete_with_usage.assert_not_awaited()
 
     asyncio.run(run())
 
@@ -585,7 +586,7 @@ def test_query_planner_strict_parser_and_original_text_fallback(raw):
     with pytest.raises(APIError):
         parse_queries(raw)
     client = AsyncMock(spec=OpenRouterClient)
-    client.complete.return_value = raw
+    client.complete_with_usage.return_value = CompletionResult(raw, ModelUsage())
     plan = asyncio.run(KnowledgeQueryPlanner(Settings(), client).plan(request_data()))
     assert plan.queries == (request_data().message,) and plan.completion_received
     assert plan.status is QueryPlannerStatus.ORIGINAL_TEXT_FALLBACK
@@ -788,9 +789,11 @@ def test_planner_unexpected_error_and_cancellation_stop_workflow(monkeypatch, ca
         raise asyncio.CancelledError if cancelled else RuntimeError("private")
 
     if stage == "completion":
-        client.complete.side_effect = fail
+        client.complete_with_usage.side_effect = fail
     else:
-        client.complete.return_value = json.dumps({"knowledge_queries": ["адрес"]})
+        client.complete_with_usage.return_value = CompletionResult(
+            json.dumps({"knowledge_queries": ["адрес"]}), ModelUsage()
+        )
         monkeypatch.setattr(
             "ai_consultant_bot.ai_core.query_planner."
             + ("prepare_decision_context" if stage == "context" else "parse_queries"),
@@ -802,20 +805,20 @@ def test_planner_unexpected_error_and_cancellation_stop_workflow(monkeypatch, ca
         assert caught.value.code == "query_planner_internal_error"
         assert caught.value.completion_received
     if stage == "context":
-        client.complete.assert_not_awaited()
+        client.complete_with_usage.assert_not_awaited()
     else:
-        client.complete.assert_awaited_once()
+        client.complete_with_usage.assert_awaited_once()
 
 
 def test_rejected_decision_is_counted_even_if_legacy_provider_fails():
     client = AsyncMock(spec=OpenRouterClient)
     client.decisions.return_value = {}
-    client.complete.side_effect = APIError("openrouter", "http_error", 503)
+    client.complete_with_usage.side_effect = APIError("openrouter", "http_error", 503)
     with pytest.raises(OrchestrationError) as caught:
         asyncio.run(create_text_orchestrator(Settings(), client).run(request_data()))
     assert caught.value.completion_received
     client.decisions.assert_awaited_once()
-    client.complete.assert_awaited_once()
+    client.complete_with_usage.assert_awaited_once()
 
 
 def test_unknown_workflow_never_executes():

@@ -6,7 +6,9 @@ from dataclasses import replace
 from loguru import logger
 
 from ai_consultant_bot.ai_core.contracts import (
+    AgentError,
     AgentRequest,
+    AgentResult,
     AgentStatus,
     OrchestrationResult,
     StepResult,
@@ -15,6 +17,7 @@ from ai_consultant_bot.ai_core.contracts import (
     valid_request,
 )
 from ai_consultant_bot.ai_core.decision import DecisionRouter
+from ai_consultant_bot.ai_core.diagnostics import llm_usage_trace
 from ai_consultant_bot.ai_core.responses import (
     OrchestrationError,
     ResponseComposer,
@@ -67,6 +70,7 @@ class MainOrchestrator:
         log_stage("request", "started")
         stage = "routing"
         routing = None
+        results: tuple[StepResult, ...] = ()
         try:
             if self._decision_router is not None:
                 stage = "decision"
@@ -96,7 +100,6 @@ class MainOrchestrator:
             self._runtime.check_plan(plan)
             workflow_id = plan.workflow_id
             log_stage(stage, "success")
-            results: tuple[StepResult, ...] = ()
             for step in plan.steps:
                 stage = step.agent_id
                 log_stage(stage, "started")
@@ -121,8 +124,22 @@ class MainOrchestrator:
         except Exception as error:
             log_stage(stage, "failed")
             log_stage("request", "failed")
-            if isinstance(error, OrchestrationError) and routing and routing.completion_received:
-                error.completion_received = True
+            if isinstance(error, OrchestrationError):
+                trace_steps = results
+                if stage == "decision" and routing is None and error.completion_received:
+                    trace_steps = (
+                        StepResult(
+                            "decision",
+                            AgentResult(
+                                AgentStatus.FAILED,
+                                error=AgentError(error.service, error.code),
+                                completion_received=True,
+                            ),
+                        ),
+                    )
+                error.usage_trace = llm_usage_trace(routing, trace_steps)
+                if routing and routing.completion_received:
+                    error.completion_received = True
             raise
         log_stage("request", response.status.value)
         return OrchestrationResult(

@@ -165,6 +165,7 @@ def test_openrouter_model_override_and_payload() -> None:
             "messages": [{"role": "user", "content": "Тест"}],
             "max_tokens": 1000,
             "stream": False,
+            "usage": {"include": True},
         }
         return httpx.Response(
             200,

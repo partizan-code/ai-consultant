@@ -189,12 +189,14 @@ class KnowledgeSpecialist:
                 AgentStatus.FAILED, error=AgentError("ai_core", "missing_routing_decision")
             )
         received = False
+        usage = None
         planner_status = None
         queries = decision.knowledge_queries
         if self._planner is not None:
             plan = await self._planner.plan(request)
             queries, received = plan.queries, plan.completion_received
             planner_status = plan.status
+            usage = plan.usage
         elif not queries:
             queries = (request.message,)
         output = replace(
@@ -203,4 +205,4 @@ class KnowledgeSpecialist:
         )
         if self._diagnostics_sink is not None:
             self._diagnostics_sink(RetrievalDiagnostics(queries, planner_status, output.evidence))
-        return AgentResult(AgentStatus.SUCCESS, output, completion_received=received)
+        return AgentResult(AgentStatus.SUCCESS, output, completion_received=received, usage=usage)

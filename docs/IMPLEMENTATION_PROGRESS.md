@@ -5,7 +5,66 @@
 Актуально на 5 декабря 2026 года. Основные возможности первой версии реализованы.
 Этот документ содержит текущую сводку готовности и границы проверки.
 
-## Текущий этап: точность процедур и контекст Support K03/K05.2
+## Текущий этап: расходы LLM по выполненным вызовам
+
+Разработка выполнена локально в режиме DEVELOPMENT в `main` от
+`f295ae692788b81470e8a01904c8b9ca572866ca`; исходные working tree и index были чистыми.
+Локально настроен upstream `origin/main`; удалённое состояние в этом этапе не проверялось.
+
+Единый `ModelUsage` передаёт фактические model/provider, токены, USD и generation ID
+из Chat Completions и Decisions. `complete_with_usage()` возвращает полный результат,
+а `complete()` по-прежнему возвращает строку за один сетевой запрос. Неизвестные
+данные остаются `None`, реальный `cost = 0` сохраняется. Метаданные полученного
+ответа переживают ошибки разбора Decision, Planner, Support и Legacy.
+
+Диагностика содержит `llm_calls` и `usage_summary`. Расходы Decision, Planner,
+Support и Legacy учитываются по выполненной цепочке, без повторного суммирования
+Decision или одинакового generation ID. Итог стоимости доступен только при полном
+учёте; иначе панель показывает известную сумму и этапы с недоступной стоимостью.
+Для ошибки всей цепочки безопасная `usage_trace` передаётся только в HTTP 409
+административного тестового чата и показывается рядом с ошибкой. Бизнес-ответ,
+история и SQLite при этом не меняются. Подробности описаны в
+[панели](ADMIN_PANEL.md) и [архитектуре](ARCHITECTURE.md).
+
+Изменённые файлы этого этапа:
+
+| Каталог | Файлы |
+| --- | --- |
+| `src/ai_consultant_bot/` | `model_usage.py` (новый), `openrouter.py`, `model_sandbox_panel.py`, `panel_client.py`, `web.py` |
+| `src/ai_consultant_bot/ai_core/` | `contracts.py`, `decision.py`, `query_planner.py`, `knowledge.py`, `support.py`, `legacy.py`, `diagnostics.py`, `orchestrator.py`, `responses.py` (только метаданные ошибки, без правок ResponseValidator) |
+| `tests/` | `test_llm_usage.py` (новый), `test_api_clients.py`, `test_ai_core.py`, `test_decision.py`, `test_text_workflow.py`, `test_model_sandbox.py`, `test_panel.py`, `test_sandbox_chat.py` |
+| `docs/` | `ADMIN_PANEL.md`, `ARCHITECTURE.md`, `IMPLEMENTATION_PROGRESS.md` |
+
+Пример на **синтетических** данных, без реального запроса к OpenRouter:
+
+| Этап | Модель | Provider | Input | Output | USD |
+| --- | --- | --- | ---: | ---: | ---: |
+| Decision | typesafe/jev-1.13-test | decision-provider | 13 | 0 | 0.000013 |
+| Query Planner | actual/query_planner | actual-provider | 31 | 9 | 0.000017 |
+| Support | actual/support | actual-provider | 31 | 9 | 0.000017 |
+
+`known_cost_usd = total_cost_usd = 0.000047`, `cost_complete = true`,
+`missing_cost_stages = []`, `total_input_tokens = 75`, `total_output_tokens = 18`.
+Если Support не вернул cost, `known_cost_usd = 0.000030`, `total_cost_usd = null`,
+`cost_complete = false`, `missing_cost_stages = ["support"]`.
+
+Итоговый полный `mise run test` на Windows, Python 3.13.18:
+**954 passed in 152.65s**, без предупреждений. Ruff lint и format-check прошли для
+всех 22 затронутых Python-файлов; `git diff --check` прошёл. В тестах использованы
+синтетические ответы, MockTransport/ASGI и headless AppTest. Временный test-plugin
+блокировал реальные соединения AnyIO/HTTPX, доступ к проектным `.env` и SQLite вне
+временного каталога; для pytest/uv использованы отдельные временные каталоги.
+Первоначальные сбои из-за прав стандартных каталогов и правил временного
+test-plugin устранены. Проверены успешные цепочки, fallback и ошибки парсинга,
+нулевой/неизвестный cost, ошибки HTTP, дедупликация, безопасный HTTP 409 и
+отсутствие Usage в клиентской истории и SQLite.
+
+Реальные внешние API, браузерные тесты и macOS/Linux не запускались.
+Промпты, маршрутизация, Retrieval, Evidence-контракты,
+ResponseValidator, база знаний, SQLite schema, модели и зависимости сохранены.
+Staging, commit, push и fetch не выполнялись; изменения остаются локальными.
+
+## Предыдущий этап: точность процедур и контекст Support K03/K05.2
 
 Точечная коррекция выполнена локально в режиме DEVELOPMENT в `main` от
 `fe2aac52be744cb3202292cde446673495192a5f`; исходные working tree и index были чистыми.

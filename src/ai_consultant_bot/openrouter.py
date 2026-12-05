@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Literal, TypedDict
 
 import httpx
@@ -9,11 +10,31 @@ import httpx
 from ai_consultant_bot.api_http import APIError, create_http_client, request_json
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.decisions import DecisionsAPIError, DecisionsRequest
+from ai_consultant_bot.model_usage import ModelUsage, extract_model_usage
 
 
 class ChatMessage(TypedDict):
     role: Literal["system", "user", "assistant"]
     content: str
+
+
+@dataclass(frozen=True)
+class CompletionResult:
+    text: str
+    usage: ModelUsage
+
+
+class CompletionAPIError(APIError):
+    """Preserve accounting from rejected responses without retaining their content."""
+
+    def __init__(self, error: APIError, usage: ModelUsage) -> None:
+        super().__init__(
+            error.service,
+            error.code,
+            error.status_code,
+            definitely_not_sent=error.definitely_not_sent,
+        )
+        self.usage = usage
 
 
 class OpenRouterClient:
@@ -68,6 +89,16 @@ class OpenRouterClient:
         model: str | None = None,
         max_tokens: int | None = None,
     ) -> str:
+        """Backward-compatible text-only interface; exactly one generation request."""
+        return (await self.complete_with_usage(messages, model=model, max_tokens=max_tokens)).text
+
+    async def complete_with_usage(
+        self,
+        messages: list[ChatMessage],
+        *,
+        model: str | None = None,
+        max_tokens: int | None = None,
+    ) -> CompletionResult:
         """Caller supplies a stored model override; secrets are never persisted here."""
         key = self._settings.openrouter_api_key
         if not key or any(char.isspace() for char in key):
@@ -77,21 +108,28 @@ class OpenRouterClient:
             raise ValueError("A model and at least one message are required")
         if max_tokens is not None and (type(max_tokens) is not int or max_tokens <= 0):
             raise ValueError("max_tokens must be a positive integer")
-        data = await request_json(
-            self._http,
-            "openrouter",
-            "POST",
-            "chat/completions",
-            headers={"Authorization": f"Bearer {key}"},
-            body={
-                "model": selected_model,
-                "messages": messages,
-                "max_tokens": self._settings.max_completion_tokens
-                if max_tokens is None
-                else max_tokens,
-                "stream": False,
-            },
-        )
+        try:
+            data = await request_json(
+                self._http,
+                "openrouter",
+                "POST",
+                "chat/completions",
+                headers={"Authorization": f"Bearer {key}"},
+                body={
+                    "model": selected_model,
+                    "messages": messages,
+                    "max_tokens": self._settings.max_completion_tokens
+                    if max_tokens is None
+                    else max_tokens,
+                    "stream": False,
+                    "usage": {"include": True},
+                },
+            )
+        except APIError as error:
+            if error.code == "external_api_disabled":
+                raise
+            raise CompletionAPIError(error, ModelUsage()) from None
+        usage = extract_model_usage(data)
         try:
             if not isinstance(data, dict) or "error" in data:
                 raise ValueError
@@ -102,5 +140,7 @@ class OpenRouterClient:
             if not isinstance(text, str) or not text.strip():
                 raise ValueError
         except (KeyError, IndexError, TypeError, AttributeError, ValueError):
-            raise APIError("openrouter", "invalid_completion_response") from None
-        return text.strip()
+            raise CompletionAPIError(
+                APIError("openrouter", "invalid_completion_response"), usage
+            ) from None
+        return CompletionResult(text.strip(), usage)
