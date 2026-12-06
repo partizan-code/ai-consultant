@@ -8,6 +8,8 @@ from dataclasses import asdict
 from typing import Any
 
 from ai_consultant_bot.ai_core.decision import (
+    DEFAULT_DECISION_CLARIFICATION_POLICY,
+    DEFAULT_DECISION_MULTIPLE_INTENTS_POLICY,
     DEFAULT_DECISION_POLICY,
     validate_decision_policy,
 )
@@ -52,6 +54,14 @@ def read_settings(settings: Settings) -> dict[str, Any]:
             "decision_policy": read_optional_setting(
                 connection, "decision_policy", DEFAULT_DECISION_POLICY
             ),
+            "decision_clarification_policy": read_optional_setting(
+                connection, "decision_clarification_policy", DEFAULT_DECISION_CLARIFICATION_POLICY
+            ),
+            "decision_multiple_intents_policy": read_optional_setting(
+                connection,
+                "decision_multiple_intents_policy",
+                DEFAULT_DECISION_MULTIPLE_INTENTS_POLICY,
+            ),
             "knowledge_query_planner_prompt": read_optional_setting(
                 connection, "knowledge_query_planner_prompt", DEFAULT_KNOWLEDGE_QUERY_PLANNER_PROMPT
             ),
@@ -86,6 +96,8 @@ def update_settings(
     decision_policy: str | None = None,
     knowledge_query_planner_prompt: str | None = None,
     sales_system_prompt: str | None = None,
+    decision_clarification_policy: str | None = None,
+    decision_multiple_intents_policy: str | None = None,
 ) -> dict[str, Any]:
     values = {}
     for key, value in (
@@ -110,6 +122,14 @@ def update_settings(
         values["sales_system_prompt"] = validate_sales_prompt(sales_system_prompt)
     if decision_policy is not None:
         values["decision_policy"] = validate_decision_policy(decision_policy)
+    if decision_clarification_policy is not None:
+        values["decision_clarification_policy"] = validate_decision_policy(
+            decision_clarification_policy
+        )
+    if decision_multiple_intents_policy is not None:
+        values["decision_multiple_intents_policy"] = validate_decision_policy(
+            decision_multiple_intents_policy
+        )
     if knowledge_query_planner_prompt is not None:
         values["knowledge_query_planner_prompt"] = validate_query_planner_prompt(
             knowledge_query_planner_prompt

@@ -14,6 +14,8 @@ from loguru import logger
 
 from ai_consultant_bot.ai_core.contracts import OrchestrationResult
 from ai_consultant_bot.ai_core.decision import (
+    DEFAULT_DECISION_CLARIFICATION_POLICY,
+    DEFAULT_DECISION_MULTIPLE_INTENTS_POLICY,
     DEFAULT_DECISION_POLICY,
     validate_decision_policy,
 )
@@ -67,6 +69,8 @@ class ModelDialogue:
         knowledge: Sequence[KnowledgeDocument] | None = None,
         support_system_prompt: str = DEFAULT_SUPPORT_SYSTEM_PROMPT,
         decision_policy: str = DEFAULT_DECISION_POLICY,
+        decision_clarification_policy: str = DEFAULT_DECISION_CLARIFICATION_POLICY,
+        decision_multiple_intents_policy: str = DEFAULT_DECISION_MULTIPLE_INTENTS_POLICY,
         knowledge_query_planner_prompt: str = DEFAULT_KNOWLEDGE_QUERY_PLANNER_PROMPT,
         sales_system_prompt: str = DEFAULT_SALES_SYSTEM_PROMPT,
     ) -> None:
@@ -74,6 +78,10 @@ class ModelDialogue:
         self.support_system_prompt = validate_support_prompt(support_system_prompt)
         self.sales_system_prompt = validate_sales_prompt(sales_system_prompt)
         self.decision_policy = validate_decision_policy(decision_policy)
+        self.decision_clarification_policy = validate_decision_policy(decision_clarification_policy)
+        self.decision_multiple_intents_policy = validate_decision_policy(
+            decision_multiple_intents_policy
+        )
         self.knowledge_query_planner_prompt = validate_query_planner_prompt(
             knowledge_query_planner_prompt
         )
@@ -202,6 +210,8 @@ class ModelDialogue:
             self.decision_policy,
             self.knowledge_query_planner_prompt,
             sales_system_prompt=self.sales_system_prompt,
+            decision_clarification_policy=self.decision_clarification_policy,
+            decision_multiple_intents_policy=self.decision_multiple_intents_policy,
             diagnostics_sink=diagnostics_sink,
         ).run(request)
         if self.state() != before:

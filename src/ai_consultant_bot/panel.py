@@ -14,6 +14,8 @@ from streamlit.delta_generator import DeltaGenerator
 
 from ai_consultant_bot.ai_core.decision import (
     DECISION_PROMPT_MAX_CHARS,
+    DEFAULT_DECISION_CLARIFICATION_POLICY,
+    DEFAULT_DECISION_MULTIPLE_INTENTS_POLICY,
     DEFAULT_DECISION_POLICY,
 )
 from ai_consultant_bot.ai_core.query_planner import (
@@ -719,6 +721,25 @@ def show_settings(settings: Settings) -> None:
             max_chars=DECISION_PROMPT_MAX_CHARS,
             height=260,
             key="settings_decision_policy",
+            help="Инструкция только для определения primary_intent.",
+        )
+        clarification_prompt = st.text_area(
+            "Decision Clarification Policy",
+            value=data.get("decision_clarification_policy", DEFAULT_DECISION_CLARIFICATION_POLICY),
+            max_chars=DECISION_PROMPT_MAX_CHARS,
+            height=200,
+            key="settings_decision_clarification_policy",
+            help="Инструкция только для needs_clarification: нужно ли уточнить маршрут.",
+        )
+        multiple_intents_prompt = st.text_area(
+            "Decision Multiple Intents Policy",
+            value=data.get(
+                "decision_multiple_intents_policy", DEFAULT_DECISION_MULTIPLE_INTENTS_POLICY
+            ),
+            max_chars=DECISION_PROMPT_MAX_CHARS,
+            height=200,
+            key="settings_decision_multiple_intents_policy",
+            help="Инструкция только для multiple_intents: есть ли независимые задачи.",
         )
         planner_prompt = st.text_area(
             "Knowledge Query Planner Prompt",
@@ -754,6 +775,8 @@ def show_settings(settings: Settings) -> None:
                     "support_model": support_model,
                     "decision_min_confidence": decision_confidence,
                     "decision_policy": decision_prompt,
+                    "decision_clarification_policy": clarification_prompt,
+                    "decision_multiple_intents_policy": multiple_intents_prompt,
                     "knowledge_query_planner_prompt": planner_prompt,
                     "support_system_prompt": support_prompt,
                     "sales_system_prompt": sales_prompt,

@@ -154,6 +154,8 @@ def create_app(
                 "support_model",
                 "decision_min_confidence",
                 "decision_policy",
+                "decision_clarification_policy",
+                "decision_multiple_intents_policy",
                 "knowledge_query_planner_prompt",
                 "support_system_prompt",
                 "sales_system_prompt",
@@ -238,6 +240,8 @@ def create_app(
             support_system_prompt=selected["support_system_prompt"],
             sales_system_prompt=selected["sales_system_prompt"],
             decision_policy=selected["decision_policy"],
+            decision_clarification_policy=selected["decision_clarification_policy"],
+            decision_multiple_intents_policy=selected["decision_multiple_intents_policy"],
             knowledge_query_planner_prompt=selected["knowledge_query_planner_prompt"],
         )
         try:

@@ -172,6 +172,8 @@ def set_setting(connection: sqlite3.Connection, key: str, value: str) -> None:
         "decision_api_model",
         "decision_min_confidence",
         "decision_policy",
+        "decision_clarification_policy",
+        "decision_multiple_intents_policy",
         "knowledge_query_planner_prompt",
         "support_model",
         "decision_max_tokens",

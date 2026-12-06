@@ -25,13 +25,18 @@ Production и staging развёрнуты на VPS, рабочий канал �
 Workflow и Jev Decision Layer доступны только в административном тестовом чате и CLI.
 Jev через Decisions API возвращает Choice/Noul, Python проверяет пороги и allowlist.
 Query Planner внутри Knowledge готовит до трёх запросов; Python выполняет локальный
-лексический поиск. Модель Decisions API, confidence, policy, промпты Planner/Support/Sales
-сохраняются в «Настройках» без миграции. Production-очередь и подсказки остаются на
+лексический поиск. Модель Decisions API, confidence, три независимые Decision Policy,
+промпты Planner/Support/Sales сохраняются в «Настройках» без миграции.
+Production-очередь и подсказки остаются на
 Legacy и не обращаются к Decisions API. Минимизация данных и разделение ожидаемых
 ошибок и внутренних сбоев сохранены. Sales Specialist подключён к тестовому
 Decision routing по `sales`, с самостоятельным сохраняемым prompt и Sales-нормализацией
 существующего Lead. `product`, `mixed` и `ambiguous` сохраняют Legacy.
 Основная фабрика обработки обращений использует исключительно Legacy.
+Intent Policy применяется только к Choice; уточнение маршрута и несколько намерений
+оцениваются по отдельным Noul-инструкциям в том же единственном Decisions request.
+Сохранённые настройки не перезаписываются. Семантическое качество новых инструкций
+требует отдельной приёмки реальной модели; автономные mocks его не подтверждают.
 Проверки реализации и ограничения описаны в
 [сводке](IMPLEMENTATION_PROGRESS.md) и [архитектуре](ARCHITECTURE.md).
 

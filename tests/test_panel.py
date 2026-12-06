@@ -469,6 +469,12 @@ def test_panel_settings_status_and_reload(backend: SimpleNamespace) -> None:
     app.text_input(key="settings_support_model").set_value("support/model")
     app.number_input(key="settings_decision_min_confidence").set_value(0.85)
     app.text_area(key="settings_decision_policy").set_value("Новая инструкция Decision.")
+    app.text_area(key="settings_decision_clarification_policy").set_value(
+        "Новая инструкция Clarify."
+    )
+    app.text_area(key="settings_decision_multiple_intents_policy").set_value(
+        "Новая инструкция Multi."
+    )
     app.text_area(key="settings_support_system_prompt").set_value("Новая инструкция Support.")
     app.text_area(key="settings_sales_system_prompt").set_value("Новая инструкция Sales.")
     app.text_area(key="settings_knowledge_query_planner_prompt").set_value(
@@ -481,6 +487,8 @@ def test_panel_settings_status_and_reload(backend: SimpleNamespace) -> None:
         "support_model": "support/model",
         "decision_min_confidence": 0.85,
         "decision_policy": "Новая инструкция Decision.",
+        "decision_clarification_policy": "Новая инструкция Clarify.",
+        "decision_multiple_intents_policy": "Новая инструкция Multi.",
         "support_system_prompt": "Новая инструкция Support.",
         "sales_system_prompt": "Новая инструкция Sales.",
         "knowledge_query_planner_prompt": "Новая инструкция Planner.",
@@ -1349,6 +1357,10 @@ def test_timer_keeps_settings_edits_and_shows_current_saved_values(
     app.session_state["settings_decision_api_model"] = "unsaved/decision"
     app.session_state["settings_support_model"] = "unsaved/support"
     app.session_state["settings_decision_policy"] = "Несохранённая инструкция Decision"
+    app.session_state["settings_decision_clarification_policy"] = "Несохранённая инструкция Clarify"
+    app.session_state["settings_decision_multiple_intents_policy"] = (
+        "Несохранённая инструкция Multi"
+    )
     app.run()
     backend.settings = {"model": "external/model"}
     backend.calls.clear()
@@ -1361,6 +1373,14 @@ def test_timer_keeps_settings_edits_and_shows_current_saved_values(
     assert app.session_state["settings_decision_api_model"] == "unsaved/decision"
     assert app.session_state["settings_support_model"] == "unsaved/support"
     assert app.session_state["settings_decision_policy"] == "Несохранённая инструкция Decision"
+    assert (
+        app.session_state["settings_decision_clarification_policy"]
+        == "Несохранённая инструкция Clarify"
+    )
+    assert (
+        app.session_state["settings_decision_multiple_intents_policy"]
+        == "Несохранённая инструкция Multi"
+    )
     assert any("external/model" in item.value for item in app.caption)
     assert backend.calls == [("GET", "settings", None)]
 

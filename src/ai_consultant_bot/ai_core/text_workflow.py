@@ -2,7 +2,12 @@
 
 from collections.abc import Callable
 
-from ai_consultant_bot.ai_core.decision import DEFAULT_DECISION_POLICY, DecisionRouter
+from ai_consultant_bot.ai_core.decision import (
+    DEFAULT_DECISION_CLARIFICATION_POLICY,
+    DEFAULT_DECISION_MULTIPLE_INTENTS_POLICY,
+    DEFAULT_DECISION_POLICY,
+    DecisionRouter,
+)
 from ai_consultant_bot.ai_core.knowledge import KnowledgeSpecialist
 from ai_consultant_bot.ai_core.legacy import LegacyConsultationAgent
 from ai_consultant_bot.ai_core.orchestrator import MainOrchestrator
@@ -63,6 +68,8 @@ def create_text_orchestrator(
     decision_policy: str = DEFAULT_DECISION_POLICY,
     knowledge_query_planner_prompt: str = DEFAULT_KNOWLEDGE_QUERY_PLANNER_PROMPT,
     *,
+    decision_clarification_policy: str = DEFAULT_DECISION_CLARIFICATION_POLICY,
+    decision_multiple_intents_policy: str = DEFAULT_DECISION_MULTIPLE_INTENTS_POLICY,
     sales_system_prompt: str = DEFAULT_SALES_SYSTEM_PROMPT,
     diagnostics_sink: Callable[[RetrievalDiagnostics], None] | None = None,
 ) -> MainOrchestrator:
@@ -90,5 +97,11 @@ def create_text_orchestrator(
         TextWorkflowRouter(),
         ResponseComposer(),
         ResponseValidator(settings),
-        DecisionRouter(settings, client, decision_policy),
+        DecisionRouter(
+            settings,
+            client,
+            decision_policy,
+            clarification_policy=decision_clarification_policy,
+            multiple_intents_policy=decision_multiple_intents_policy,
+        ),
     )
