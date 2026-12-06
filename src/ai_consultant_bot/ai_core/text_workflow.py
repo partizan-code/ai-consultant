@@ -29,7 +29,10 @@ from ai_consultant_bot.ai_core.sales import DEFAULT_SALES_SYSTEM_PROMPT, SalesSp
 from ai_consultant_bot.ai_core.sandbox_diagnostics import RetrievalDiagnostics
 from ai_consultant_bot.ai_core.support import DEFAULT_SUPPORT_SYSTEM_PROMPT, SupportSpecialist
 from ai_consultant_bot.config import Settings
-from ai_consultant_bot.consultation import TEST_LEGACY_PAYMENT_INSTRUCTION
+from ai_consultant_bot.consultation import (
+    TEST_LEGACY_PAYMENT_INSTRUCTION,
+    TEST_LEGACY_SYSTEM_PROMPT,
+)
 from ai_consultant_bot.openrouter import OpenRouterClient
 
 AMBIGUOUS_LEGACY_INSTRUCTION = """# ПРЕДМЕТ И ФОКУС ОБРАЩЕНИЯ
@@ -79,6 +82,8 @@ def create_text_orchestrator(
         LegacyConsultationAgent(
             settings,
             client,
+            system_prompt=TEST_LEGACY_SYSTEM_PROMPT,
+            normalization_profile="sales",
             system_prompt_extension=TEST_LEGACY_PAYMENT_INSTRUCTION,
             ambiguous_system_instruction=AMBIGUOUS_LEGACY_INSTRUCTION,
         ),

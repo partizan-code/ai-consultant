@@ -18,7 +18,12 @@ from ai_consultant_bot.ai_core.text_workflow import (
     create_text_orchestrator,
 )
 from ai_consultant_bot.config import Settings
-from ai_consultant_bot.consultation import TEST_LEGACY_PAYMENT_INSTRUCTION, build_prompt
+from ai_consultant_bot.consultation import (
+    SYSTEM_PROMPT,
+    TEST_LEGACY_PAYMENT_INSTRUCTION,
+    TEST_LEGACY_SYSTEM_PROMPT,
+    build_prompt,
+)
 from ai_consultant_bot.knowledge import KnowledgeDocument
 from ai_consultant_bot.model_sandbox import ModelDialogue
 from ai_consultant_bot.openrouter import OpenRouterClient
@@ -169,6 +174,9 @@ def test_only_test_workflow_ambiguous_or_clarify_gets_context_extension(mode):
         post={},
         source_type="message",
         knowledge=KNOWLEDGE,
+        system_prompt=(
+            SYSTEM_PROMPT if mode in ("production", "plain_agent") else TEST_LEGACY_SYSTEM_PROMPT
+        ),
     )
     calls = []
 
