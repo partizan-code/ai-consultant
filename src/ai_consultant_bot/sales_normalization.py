@@ -13,8 +13,10 @@ _PAIR = re.compile(
     rf"(?P<first>{_NUMBER})\s*(?P<unit1>{_UNIT})?\s*(?:[хx×*]|на)\s*"
     rf"(?P<second>{_NUMBER})\s*(?P<unit2>{_UNIT})?"
 )
-_LABELED = re.compile(rf"(?:(?:по|в)\s+)?(?P<axis>{_AXIS})\s*[:=]?\s*{_MEASURE}")
-_REVERSED_LABEL = re.compile(rf"{_MEASURE}\s+(?:(?:по|в)\s+)?(?P<axis>{_AXIS})")
+_LABELED = re.compile(
+    rf"(?:(?:по|в)\s+)?(?P<axis>{_AXIS})\s*(?:(?:все-таки|теперь)\s+)?[:=]?\s*{_MEASURE}"
+)
+_REVERSED_LABEL = re.compile(rf"{_MEASURE}\s+(?:(?:по|в)\s+|(?:[—–-]\s*)?это\s+)?(?P<axis>{_AXIS})")
 _UNCERTAIN = re.compile(
     r"\b(?:или|либо|примерно|около|приблизительно|возможно|наверное|от|до|не|более|менее)\b"
     r"|[~≈±<>/]|(?<=[0-9])\s*[-–—]\s*(?=[0-9])"
@@ -77,7 +79,9 @@ def _furniture(value: str) -> str | None:
     return "диван" if sofa else "другое" if other else None
 
 
-def _source(quote: str, history: list[dict[str, str]]) -> tuple[str, str]:
+def _source(
+    quote: str, history: list[dict[str, str]], *, dimensions: bool = False
+) -> tuple[str, str]:
     """Use the latest matching incoming occurrence and its preceding assistant turn."""
     for index in range(len(history) - 1, -1, -1):
         item = history[index]
@@ -90,16 +94,29 @@ def _source(quote: str, history: list[dict[str, str]]) -> tuple[str, str]:
                 ),
                 "",
             )
-            return _quote_context(quote, _text(item["text"])), _text(question)
+            return _quote_context(quote, _text(item["text"]), dimensions=dimensions), _text(
+                question
+            )
     return "", ""
 
 
-def _quote_context(quote: str, source: str) -> str:
+def _quote_context(quote: str, source: str, *, dimensions: bool = False) -> str:
     """Keep the quoted clause, including adjacent qualifiers, units and currency."""
     start = source.rfind(_text(quote))
     end = start + len(_text(quote))
     left, right = 0, len(source)
-    for boundary in re.finditer(r";|,(?![0-9])|\s+(?:и|а|но|также)\s+", source):
+    boundaries = r";|,(?![0-9])|\s+(?:и|а|но|также)\s+"
+    if dimensions:
+        boundaries += r"|[.!?](?![0-9])"
+    for boundary in re.finditer(boundaries, source):
+        if (
+            dimensions
+            and boundary.group().strip() in {",", "и"}
+            and re.search(rf"\b{_AXIS}\s*$", source[: boundary.start()])
+            and re.match(rf"\s*{_AXIS}\b", source[boundary.end() :])
+        ):
+            # "длина и глубина 240" does not establish a single axis.
+            continue
         if boundary.end() <= start:
             left = boundary.end()
         elif boundary.start() >= end:
@@ -154,14 +171,15 @@ def _decimal_text(value: Decimal) -> str:
 
 def _dimension_quote(quote: str, history: list[dict[str, str]]) -> dict[str, Decimal] | None:
     value = _text(quote)
-    source, question = _source(quote, history)
-    if _UNCERTAIN.search(source):
+    source, question = _source(quote, history, dimensions=True)
+    if _UNCERTAIN.search(source) or re.search(rf"\b{_AXIS}\s*(?:и|,)\s*{_AXIS}\b", source):
         return None
     # A model may leave the unit just outside an otherwise complete numeric quote.
     start = source.rfind(_text(quote))
     suffix = re.match(rf"\s*(?P<unit>{_UNIT})\b", source[start + len(_text(quote)) :])
     suffix_unit = suffix["unit"] if suffix else None
     # Only overall length/depth are supported, never height or sleeping area.
+    value = re.sub(r"^перемерил(?:а)?\s*,\s*", "", value)
     value = re.sub(r"^(?:(?:размеры?|габариты|диван|нужен|нужны|теперь)\s*:?\s*)+", "", value)
     pair = _PAIR.fullmatch(value)
     if pair:

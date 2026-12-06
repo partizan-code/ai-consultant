@@ -220,6 +220,112 @@ def test_dimensions_set_and_append_semantics(operation, quote, known, expected):
     assert result.lead.dimensions == expected
 
 
+@pytest.mark.parametrize("operation", ["string", "set", "append"])
+@pytest.mark.parametrize(
+    "source,quote",
+    [
+        ("длина всё-таки 3800 мм", "длина всё-таки 3800 мм"),
+        ("длина теперь 3800 мм", "длина теперь 3800 мм"),
+        ("Перемерил, длина всё-таки 3800 мм.", "Перемерил, длина всё-таки 3800 мм."),
+        ("Перемерил, длина всё-таки 3800 мм.", "длина всё-таки 3800 мм"),
+        ("Перемерил, длина всё-таки 3800 мм.", "длина всё-таки 3800"),
+        ("Перемерил, длина всё-таки 3800 мм.", "3800 мм"),
+        ("Перемерил, длина всё-таки 3800 мм.", "3800"),
+    ],
+)
+def test_dimension_correction_quotes_preserve_operation_semantics(operation, source, quote):
+    update = quote if operation == "string" else {operation: [quote]}
+    result = sales({"dimensions": update}, source, known=Lead(dimensions="350 х 120"))
+    assert result.lead.dimensions == ("380 х 120" if operation == "append" else "380 х 0")
+
+
+@pytest.mark.parametrize("quote", ["глубина теперь 1300 мм", "1300 мм", "1300"])
+def test_depth_correction_keeps_known_length(quote):
+    result = sales(
+        {"dimensions": {"append": [quote]}},
+        "Перемерил, глубина теперь 1300 мм.",
+        known=Lead(dimensions="380 х 120"),
+    )
+    assert result.lead.dimensions == "380 х 130"
+
+
+@pytest.mark.parametrize("quote", ["240 см — это длина", "240 см", "240"])
+def test_reversed_explicit_axis_without_previous_dimensions(quote):
+    assert sales({"dimensions": quote}, "240 см — это длина").lead.dimensions == "240 х 0"
+
+
+@pytest.mark.parametrize(
+    "source,quote,expected",
+    [
+        ("Длина теперь 3800 мм. Глубину пока не знаю.", "Длина теперь 3800 мм", "380 х 120"),
+        ("Длина теперь 3800 мм. Глубину пока не знаю.", "3800", "380 х 120"),
+        ("Глубину пока не знаю. Длина всё-таки 3800 мм.", "3800 мм", "380 х 120"),
+        ("Длина теперь 3800.5 мм. Глубину не знаю.", "3800.5 мм", "380,05 х 120"),
+        ("240 см — это длина. Глубину не знаю.", "240 см", "240 х 120"),
+    ],
+)
+def test_unknown_axis_in_another_sentence_does_not_block_exact_dimension(source, quote, expected):
+    result = sales({"dimensions": {"append": [quote]}}, source, known=Lead(dimensions="350 х 120"))
+    assert result.lead.dimensions == expected
+
+
+@pytest.mark.parametrize(
+    "source,quote",
+    [
+        ("длина теперь не 3800 мм", "3800 мм"),
+        ("не длина всё-таки 3800 мм", "длина всё-таки 3800 мм"),
+        ("длина теперь 3800–4000 мм", "3800"),
+        ("длина всё-таки от 3800 до 4000 мм", "3800"),
+        ("длина теперь 3800 или 4000 мм", "3800"),
+        ("длина теперь примерно 3800 мм", "3800"),
+        ("длина теперь -3800 мм", "3800"),
+        ("длина теперь 3800 м", "длина теперь 3800 м"),
+        ("теперь 3800 мм", "3800 мм"),
+        ("длина и глубина теперь 3800 мм", "3800 мм"),
+        ("длина и глубина теперь 3800 мм", "глубина теперь 3800 мм"),
+        ("длина, глубина теперь 3800 мм", "3800"),
+        ("240 см — это не длина", "240 см"),
+        ("240 см — это длина или глубина", "240 см"),
+        ("Длина теперь не 3800 мм. Глубину не знаю.", "3800"),
+    ],
+)
+def test_ambiguous_correction_keeps_dimensions_and_valid_other_updates(source, quote):
+    result = sales(
+        {"dimensions": {"append": [quote]}, "city": "Минск"},
+        f"Минск; {source}",
+        known=Lead(dimensions="350 х 120"),
+    )
+    assert result.lead == Lead(city="Минск")
+
+
+@pytest.mark.parametrize("profile", [None, "legacy"])
+def test_legacy_dimension_correction_keeps_original_quotes(profile):
+    quote = "Перемерил, длина всё-таки 3800 мм."
+    result = parse_consultation(
+        json.dumps({"reply": "Хорошо.", "lead": {"dimensions": {"append": [quote]}}}),
+        [{"direction": "incoming", "text": quote}],
+        Settings(),
+        known_lead=Lead(dimensions="350 х 120"),
+        **({} if profile is None else {"normalization_profile": profile}),
+    )
+    assert result.lead.dimensions == f"350 х 120; {quote}"
+
+
+@pytest.mark.parametrize("operation", ["string", "set", "append"])
+def test_corrected_dimensions_still_require_verbatim_incoming_evidence(operation):
+    quote = "длина теперь 3800 мм"
+    update = quote if operation == "string" else {operation: [quote]}
+    with pytest.raises(APIError, match="invalid_consultation_response"):
+        sales(
+            {"dimensions": update},
+            history=[
+                {"direction": "incoming", "text": "Перемерил, длина всё-таки 3800 мм."},
+                {"direction": "outgoing", "text": quote},
+            ],
+            known=Lead(dimensions="350 х 120"),
+        )
+
+
 @pytest.mark.parametrize(
     "quote,expected",
     [

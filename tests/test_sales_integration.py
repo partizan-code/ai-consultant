@@ -158,6 +158,72 @@ def test_invalid_sales_decision_never_selects_sales(changes):
     assert TextWorkflowRouter().route(replace(decision, **changes)) == LEGACY_PLAN
 
 
+@pytest.mark.parametrize("quote_style", ["message", "clause", "number"])
+def test_model_dialogue_applies_dimension_corrections_through_sales_specialist(quote_style):
+    settings = Settings(openrouter_api_key="synthetic-key")
+    dialogue = ModelDialogue(settings, knowledge=())
+    calls = []
+    current_updates = {}
+    turns = [
+        ("350 х 120", {"dimensions": "350 х 120"}, Lead(dimensions="350 х 120")),
+        (
+            "Перемерил, длина всё-таки 3800 мм.",
+            {
+                "dimensions": {
+                    "append": [
+                        {
+                            "message": "Перемерил, длина всё-таки 3800 мм.",
+                            "clause": "длина всё-таки 3800 мм",
+                            "number": "3800",
+                        }[quote_style]
+                    ]
+                }
+            },
+            Lead(dimensions="380 х 120"),
+        ),
+        (
+            "Глубина теперь 1300 мм. Минск.",
+            {"dimensions": {"append": ["Глубина теперь 1300 мм"]}, "city": "Минск"},
+            Lead(dimensions="380 х 130", city="Минск"),
+        ),
+        (
+            "Длина теперь 3900 или 4000 мм; бюджет 5000 BYN",
+            {"dimensions": {"append": ["3900"]}, "budget": "5000 BYN"},
+            Lead(dimensions="380 х 130", city="Минск", budget="5000 BYN"),
+        ),
+    ]
+
+    def handler(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        if is_decision(body):
+            return httpx.Response(200, json=decision_response_data(intent="sales"))
+        context = json.loads(body["messages"][-1]["content"])
+        assert context["known_lead"] == asdict(dialogue.lead)
+        assert context["history"][-1] == {"direction": "incoming", "text": text}
+        return completion({"reply": "Пожелания учтены.", "lead": current_updates})
+
+    async def run():
+        nonlocal current_updates, text
+        async with OpenRouterClient(settings, transport=httpx.MockTransport(handler)) as client:
+            for text, updates, expected in turns:
+                current_updates = updates
+                result = await dialogue.reply_result(text, client)
+                assert result.agent_id == "sales"
+                assert [step.agent_id for step in result.steps] == ["sales"]
+                assert dialogue.lead == expected
+                assert dialogue.state()["lead"] == asdict(expected)
+                assert dialogue.history[-2:] == [
+                    {"direction": "incoming", "text": text},
+                    {"direction": "outgoing", "text": result.text},
+                ]
+
+    text = ""
+    asyncio.run(run())
+    assert len(calls) == 2 * len(turns)
+    assert sum(is_decision(body) for body in calls) == len(turns)
+
+
 def test_model_dialogue_merges_normalized_sales_lead_and_diagnostics_are_read_only():
     settings = Settings(openrouter_api_key="synthetic-key")
     dialogue = ModelDialogue(settings, knowledge=())
