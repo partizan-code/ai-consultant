@@ -161,7 +161,8 @@ def test_panel_v2_shows_document_id_status_and_round_costs(
 @pytest.mark.parametrize(
     "stale", ["engine", "session", "conversation", "generation", "reset", "revision"]
 )
-def test_panel_v2_discards_stale_results(backend, monkeypatch, stale):
+@pytest.mark.parametrize("outcome", ["answered", "closed_without_reply", "closing_reply_failed"])
+def test_panel_v2_discards_stale_results(backend, monkeypatch, stale, outcome):
     app = panel()
     app.button(key="test_chat_tab").click().run()
 
@@ -185,11 +186,14 @@ def test_panel_v2_discards_stale_results(backend, monkeypatch, stale):
             st.session_state["test_chat_revision"] += 1
         state["lead"]["name"] = "Поздняя карточка"
         state["contact_status"] = "contact_refused"
+        state.update(dialogue_status="closed", exit_reason="contact_refused", non_target_streak=0)
+        diagnostics = trace("failed" if outcome == "closing_reply_failed" else "success")
+        diagnostics["outcome"] = outcome
         return {
-            "reply": "Поздний ответ",
+            "reply": "Поздний ответ" if outcome == "answered" else None,
             "state": state,
             "model": "openai/synthetic",
-            "trace": trace(),
+            "trace": diagnostics,
         }
 
     monkeypatch.setattr("ai_consultant_bot.model_sandbox_panel.admin_request", reply)
@@ -199,6 +203,93 @@ def test_panel_v2_discards_stale_results(backend, monkeypatch, stale):
     assert app.session_state["test_chat_messages"] == []
     assert app.session_state["test_chat_state"]["lead"]["name"] is None
     assert app.session_state["test_chat_state"]["contact_status"] == "active"
+    assert app.session_state["test_chat_state"]["dialogue_status"] == "active"
+
+
+@pytest.mark.parametrize("outcome", ["answered", "closed_without_reply", "closing_reply_failed"])
+def test_panel_closed_state_silence_costs_and_reset(backend, monkeypatch, outcome):
+    requests = []
+
+    def reply(settings, method, path, payload):
+        requests.append(deepcopy(payload))
+        state = deepcopy(payload["state"])
+        ignored = state["dialogue_status"] == "closed"
+        state.update(
+            dialogue_status="closed",
+            exit_reason="do_not_contact"
+            if outcome == "closed_without_reply"
+            else "human_requested",
+            non_target_streak=0,
+        )
+        if outcome == "closed_without_reply":
+            state["contact_status"] = "contact_refused"
+        diagnostics = trace()
+        diagnostics.update(
+            status="skipped"
+            if ignored
+            else "failed"
+            if outcome == "closing_reply_failed"
+            else "success",
+            outcome="ignored_closed" if ignored else outcome,
+            tools=[],
+            dialogue_status=state["dialogue_status"],
+            exit_reason=state["exit_reason"],
+            non_target_streak=0,
+            lead_extraction={"status": "skipped" if ignored else "success"},
+            **usage_trace([] if ignored else [("lead_extraction", ModelUsage(cost_usd=0.01))]),
+        )
+        if outcome == "closing_reply_failed" and not ignored:
+            diagnostics["error"] = {"code": "empty_completion_text", "stage": "v2_round_1"}
+        return {
+            "reply": "Последняя реплика" if outcome == "answered" and not ignored else None,
+            "state": state,
+            "trace": diagnostics,
+            "model": "openai/synthetic",
+        }
+
+    monkeypatch.setattr("ai_consultant_bot.model_sandbox_panel.admin_request", reply)
+    app = panel()
+    app.button(key="test_chat_tab").click().run()
+    for text in ("Завершающая реплика клиента", "Контрольное сообщение"):
+        app.text_area[0].set_value(text)
+        button(app, "Отправить сообщение").click().run()
+        assert not app.exception
+    messages = app.session_state["test_chat_messages"]
+    assert len(requests) == 2 and requests[1]["state"]["dialogue_status"] == "closed"
+    assert [message["text"] for message in messages if message["direction"] == "outgoing"] == (
+        ["Последняя реплика"] if outcome == "answered" else []
+    )
+    assert len(app.chat_message) == (3 if outcome == "answered" else 2)
+    assert all(message["text"] for message in messages)
+    captions = [item.value for item in app.caption]
+    assert "Диалог завершён" in captions
+    assert "Диалог завершён — ответ не сформирован" in captions
+    texts = [item.value for item in app.text]
+    assert "Общая стоимость: $0 USD" in texts
+    assert ("Причина: empty_completion_text" in texts) is (outcome == "closing_reply_failed")
+    previous = deepcopy(app.session_state["test_chat_state"])
+    app.button(key="test_chat_reset").click().run()
+    state = app.session_state["test_chat_state"]
+    assert state["dialogue_status"] == "active" and state["exit_reason"] is None
+    assert state["non_target_streak"] == 0 and state["session_id"] != previous["session_id"]
+    assert not app.chat_message
+
+
+def test_panel_discards_error_after_reset(backend, monkeypatch):
+    def fail(*args):
+        from ai_consultant_bot.model_sandbox_panel import reset_test_chat
+
+        reset_test_chat()
+        raise PanelError("Поздняя ошибка", usage_trace=trace("failed"))
+
+    monkeypatch.setattr("ai_consultant_bot.model_sandbox_panel.admin_request", fail)
+    app = panel()
+    app.button(key="test_chat_tab").click().run()
+    app.text_area[0].set_value("Вопрос")
+    button(app, "Отправить сообщение").click().run()
+    assert not app.exception and not app.error
+    assert app.session_state["test_chat_state"]["dialogue_status"] == "active"
+    assert not app.session_state["test_chat_messages"]
 
 
 def test_panel_card_seven_fields_persistence_phone_failure_and_reset(backend, monkeypatch):

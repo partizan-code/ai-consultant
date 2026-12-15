@@ -29,8 +29,12 @@ def set_value(value, quote):
     return {"op": "set", "value": value, "quote": quote}
 
 
-def patch_response(changes=None, *, signal=None, number=3):
-    body = {"lead_patch": patch(**(changes or {})), "contact_signal": signal}
+def patch_response(changes=None, *, signal=None, dialogue_signal=None, number=3):
+    body = {
+        "lead_patch": patch(**(changes or {})),
+        "contact_signal": signal,
+        "dialogue_signal": dialogue_signal,
+    }
     return response(text=json.dumps(body, ensure_ascii=False), number=number)
 
 

@@ -6,6 +6,11 @@ from copy import deepcopy
 from uuid import uuid4
 
 from ai_consultant_bot.ai_core.arguments import validate_arguments
+from ai_consultant_bot.ai_core.dialogue_exit import (
+    DIALOGUE_DEFAULTS,
+    decide_exit,
+    validate_dialogue_state,
+)
 from ai_consultant_bot.ai_core.knowledge import (
     DOCUMENT_ID,
     READ_KNOWLEDGE_TOOL,
@@ -41,10 +46,12 @@ SYSTEM_PROMPT = """Ты — русскоязычный консультант LE
 
 При наличии покупательского интереса и отсутствии телефона, если контакт не был отклонён, предложи оставить номер и объясни реальную пользу консультации специалиста в контексте вопроса. Не выдумывай поводы, не обещай фактическую передачу или срок связи. Игнорирование просьбы не означает отказа, однако не повторяй просьбу автоматически после каждого сообщения.
 
-Проверяй переданный контактный статус:
-- active: телефон ещё не подтверждён, проявляй уместную инициативу.
-- phone_received: не проси телефон повторно. При новом добровольно предоставленном валидном номере поблагодари и кратко заверши первичный этап, например «Спасибо! Записал ваш номер и пожелания по дивану». Не перечисляй все поля карточки, не затягивай квалификацию ради недостающих сведений и не добавляй оговорки о технических возможностях. При последующем вопросе клиента отвечай по существу, не возобновляя продажную квалификацию.
-- contact_refused: не запрашивай номер повторно. Если отказ прозвучал сейчас в процессе продажи, вежливо предложи посетить салон и заверши инициативную консультацию. Не придумывай адрес. Последующие вопросы отвечай без новой просьбы о телефоне, пока клиент сам явно не изменит решение.
+Проверяй переданный контактный статус и решение о текущей реплике:
+- Если dialogue_status=active, продолжай естественную консультацию. Для первичной квалификации обязательны только потребность в диване, валидный телефон и город. При уже полученном телефоне не запрашивай его повторно; если ещё не выяснен город или потребность, помоги уточнить только недостающее, без анкеты. Размеры, бюджет, имя, срок и точный подтип желательны, но не обязательны.
+- Если dialogue_status=closed, Python уже определил exit_reason по текущей реплике. Твоя задача — дать одну последнюю, короткую и уместную реплику, а не принимать новое решение о выходе. Не задавай вопросов, предполагающих дальнейший ответ бота, и не возобновляй продажную квалификацию. При наличии прямого фактического вопроса ответь по подтверждённым сведениям, если это уместно по причине завершения.
+- qualification_complete: поблагодари и подтверди фиксацию номера и пожеланий, не повторяй все поля и не обещай звонок или передачу. human_requested: кратко прими запрос на консультацию с человеком, не запрашивая телефон или иные обязательные поля. service_request: признай неудобство и предложи полезный общий следующий шаг без обещания проверить/перенести заказ. negative: спокойно заверши без спора и продажи. customer_finished: попрощайся. contact_refused: уважай отказ, в контексте покупки пригласи посетить салон без придуманного адреса. non_target: коротко заверши нецелевое общение.
+- При первом подтверждении нецелевого запроса (non_target_streak=1, dialogue_status=active) один раз уточни предмет обращения, если это уместно. Не убеждай купить диван, если запрос очевидно относится к другому товару.
+- Не утверждай, что передача менеджеру выполнена, звонок назначен, заявка оформлена или что ты проверил заказ. Клиенту не показываются статусы, причины, технические ограничения, внутренние коды и сведения о тестовом режиме.
 
 Если extraction_status не success, не подтверждай фиксацию нового номера и не инициируй запроса телефона в текущей реплике: ответь по существу, не объясняя внутреннюю ошибку извлечения.
 
@@ -75,6 +82,7 @@ def empty_state() -> dict:
         "history": [],
         "lead": empty_lead(),
         "contact_status": "active",
+        **DIALOGUE_DEFAULTS,
         "conversation_id": uuid4().hex,
         "session_id": uuid4().hex,
         "session_generation": 0,
@@ -102,7 +110,9 @@ class V2Dialogue:
     def restore(self, state: object) -> None:
         if (
             not isinstance(state, dict)
-            or not set(self._state) - {"lead", "contact_status"} <= set(state) <= set(self._state)
+            or not set(self._state) - {"lead", "contact_status", *DIALOGUE_DEFAULTS}
+            <= set(state)
+            <= set(self._state)
             or state["engine"] != "v2"
             or type(state["session_generation"]) is not int
             or state["session_generation"] < 0
@@ -145,6 +155,12 @@ class V2Dialogue:
             "contact_status", "phone_received" if restored["lead"]["phone"] else "active"
         )
         validate_contact_status(restored["contact_status"], restored["lead"])
+        exit_fields = set(DIALOGUE_DEFAULTS) & set(restored)
+        if exit_fields and exit_fields != set(DIALOGUE_DEFAULTS):
+            raise ValueError("Invalid V2 dialogue state")
+        if not exit_fields:
+            restored.update(DIALOGUE_DEFAULTS)
+        validate_dialogue_state(restored)
         self._state = restored
 
     def state(self) -> dict:
@@ -165,23 +181,26 @@ class V2Dialogue:
 
     async def reply(
         self, text: str, client: OpenRouterClient, *, extract_client_card: bool = False
-    ) -> tuple[str, dict]:
+    ) -> tuple[str | None, dict]:
+        if not isinstance(text, str):
+            raise ValueError("Invalid V2 message")
         text = text.strip()
         if not text or len(text) > self.settings.history_context_chars:
             raise ValueError("Invalid V2 message")
         before = self.state()
         validate_lead(before["lead"])
         validate_contact_status(before["contact_status"], before["lead"])
-        history = self._trim_pairs(
-            self._state["history"], reserve_chars=len(text), reserve_messages=1
-        )
+        validate_dialogue_state(before)
+        candidate = deepcopy(before)
         calls: list[tuple[str, ModelUsage]] = []
         tools = []
         request_id = uuid4().hex
         extraction_status = "skipped"
         stage = "v2_setup"
 
-        def trace(status: str, error: APIError | None = None) -> dict:
+        def trace(
+            status: str, error: APIError | None = None, *, outcome: str | None = None
+        ) -> dict:
             result = {
                 "engine": "v2",
                 "request_id": request_id,
@@ -189,20 +208,41 @@ class V2Dialogue:
                 "status": status,
                 "tools": tools,
                 "lead_extraction": {"status": extraction_status},
+                **{key: candidate[key] for key in DIALOGUE_DEFAULTS},
                 **usage_trace(calls),
             }
+            if outcome is not None:
+                result["outcome"] = outcome
             if error is not None:
                 result["error"] = {"code": error.code, "stage": stage}
                 if error.status_code is not None:
                     result["error"]["http_status"] = error.status_code
             return result
 
+        def commit() -> None:
+            nonlocal stage
+            if self.state() != before:
+                stage = "v2_commit"
+                error = APIError("ai_core", "test_dialogue_superseded")
+                raise V2Error(error.code, trace("failed", error))
+            self._state = candidate
+
+        if before["dialogue_status"] == "closed":
+            return None, trace("skipped", outcome="ignored_closed")
+        history = self._trim_pairs(before["history"], reserve_chars=len(text), reserve_messages=1)
+        closing_error = None
         try:
             if not self.settings.default_model.startswith("openai/"):
                 raise APIError("ai_core", "v2_incompatible_model")
             lead, contact_status = before["lead"], before["contact_status"]
             if extract_client_card:
-                lead, contact_status, extraction_status, extraction_usage = await extract_lead(
+                (
+                    lead,
+                    contact_status,
+                    signal,
+                    extraction_status,
+                    extraction_usage,
+                ) = await extract_lead(
                     client,
                     model=self.settings.default_model,
                     text=text,
@@ -213,12 +253,27 @@ class V2Dialogue:
                     contact_status=contact_status,
                 )
                 calls.append(("lead_extraction", extraction_usage))
+                candidate["non_target_streak"] = 0
+                if extraction_status == "success":
+                    reason, streak = decide_exit(
+                        lead, contact_status, signal, before["non_target_streak"]
+                    )
+                    candidate.update(
+                        dialogue_status="closed" if reason else "active",
+                        exit_reason=reason,
+                        non_target_streak=streak,
+                    )
+            candidate.update(lead=lead, contact_status=contact_status)
+            if candidate["exit_reason"] == "do_not_contact":
+                commit()
+                return None, trace("success", outcome="closed_without_reply")
             card = {key: value for key, value in lead.items() if key != "phone"}
             card["phone_present"] = bool(lead["phone"])
             context = {
                 "lead": card,
                 "contact_status": contact_status,
                 "extraction_status": extraction_status,
+                **{key: candidate[key] for key in DIALOGUE_DEFAULTS},
             }
             system = (
                 SYSTEM_PROMPT
@@ -313,18 +368,18 @@ class V2Dialogue:
                             )
                         messages.append({"role": "tool", "tool_call_id": call.id, "content": body})
         except TimeoutError:
-            error = APIError("ai_core", "v2_deadline_exceeded")
-            raise V2Error(error.code, trace("failed", error)) from None
+            closing_error = APIError("ai_core", "v2_deadline_exceeded")
         except APIError as error:
-            raise V2Error(error.code, trace("failed", error)) from None
+            if error.code == "test_dialogue_superseded":
+                raise
+            closing_error = error
         except (OSError, UnicodeError):
-            error = APIError("ai_core", "v2_skill_unavailable")
-            raise V2Error(error.code, trace("failed", error)) from None
-        if self.state() != before:
-            stage = "v2_commit"
-            error = APIError("ai_core", "test_dialogue_superseded")
-            raise V2Error(error.code, trace("failed", error))
-        candidate = deepcopy(before)
+            closing_error = APIError("ai_core", "v2_skill_unavailable")
+        if closing_error is not None:
+            if candidate["dialogue_status"] == "closed":
+                commit()
+                return None, trace("failed", closing_error, outcome="closing_reply_failed")
+            raise V2Error(closing_error.code, trace("failed", closing_error)) from None
         candidate["history"] = self._trim_pairs(
             [
                 *history,
@@ -332,7 +387,5 @@ class V2Dialogue:
                 {"direction": "outgoing", "text": reply},
             ]
         )
-        candidate["lead"] = lead
-        candidate["contact_status"] = contact_status
-        self._state = candidate
-        return reply, trace("success")
+        commit()
+        return reply, trace("success", outcome="answered")

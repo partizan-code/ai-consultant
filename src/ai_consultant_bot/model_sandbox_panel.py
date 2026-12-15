@@ -12,6 +12,7 @@ import streamlit as st
 from streamlit.delta_generator import DeltaGenerator
 
 from ai_consultant_bot.ai_core import empty_state
+from ai_consultant_bot.ai_core.dialogue_exit import DIALOGUE_STATUS_LABELS, EXIT_REASON_LABELS
 from ai_consultant_bot.ai_core.lead_extraction import EXTRACTION_TIMEOUT, empty_lead
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.panel_client import PanelError, admin_request
@@ -33,7 +34,12 @@ CONTACT_STATUS_LABELS = {
 }
 
 TEST_CHAT_ID = "test"
-AGENT_STATUS_LABELS = {"success": "Успешно", "failed": "Ошибка"}
+AGENT_STATUS_LABELS = {"success": "Успешно", "failed": "Ошибка", "skipped": "Пропущено"}
+OUTCOME_LABELS = {
+    "closed_without_reply": "Диалог завершён — ответ не сформирован",
+    "ignored_closed": "Диалог завершён — ответ не сформирован",
+    "closing_reply_failed": "Диалог завершён — ошибка последней реплики",
+}
 LLM_STAGE_LABELS = {
     "v2_round_1": "Раунд 1",
     "v2_round_2": "Раунд 2",
@@ -101,6 +107,14 @@ def show_agent_work(trace: dict | None) -> None:
 
 
 def show_v2_work(trace: dict) -> None:
+    if label := OUTCOME_LABELS.get(trace.get("outcome")):
+        st.caption(label)
+    if status := trace.get("dialogue_status"):
+        st.text(DIALOGUE_STATUS_LABELS[status])
+    if reason := trace.get("exit_reason"):
+        st.text("Завершение: " + EXIT_REASON_LABELS[reason])
+    if "non_target_streak" in trace:
+        st.text(f"Подтверждения нецелевого обращения: {trace['non_target_streak']}")
     st.text("Модель: " + trace["model"])
     st.text("Итог: " + AGENT_STATUS_LABELS.get(trace["status"], trace["status"]))
     if error := trace.get("error"):
@@ -166,6 +180,9 @@ def show_test_chat(
             "contact_status", "phone_received" if state.get("lead", {}).get("phone") else "active"
         )
         st.caption(CONTACT_STATUS_LABELS[contact_status])
+        st.caption(DIALOGUE_STATUS_LABELS[state.get("dialogue_status", "active")])
+        if reason := state.get("exit_reason"):
+            st.caption(EXIT_REASON_LABELS[reason])
         for field, label in LEAD_LABELS.items():
             with st.container(gap=2):
                 st.caption(label)
@@ -259,16 +276,19 @@ def show_test_chat(
                 ):
                     pending_message.empty()
                     return
-                additions = [
-                    incoming,
-                    {
-                        "direction": "outgoing",
-                        "text": result["reply"],
-                        "trace": result.get("trace"),
-                        "occurred_at": datetime.now(UTC).isoformat(),
-                        "imported": False,
-                    },
-                ]
+                additions = [incoming]
+                if result["reply"] is not None:
+                    additions.append(
+                        {
+                            "direction": "outgoing",
+                            "text": result["reply"],
+                            "trace": result.get("trace"),
+                            "occurred_at": datetime.now(UTC).isoformat(),
+                            "imported": False,
+                        }
+                    )
+                else:
+                    incoming["trace"] = result.get("trace")
                 st.session_state[f"{prefix}_messages"] = (
                     st.session_state[f"{prefix}_messages"] + additions
                 )[-settings.panel_page_size :]

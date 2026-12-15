@@ -228,10 +228,12 @@ def test_contact_transitions_use_grounded_signals_and_phone_validation(
         {
             "lead_patch": patch(phone=phone_patch),
             "contact_signal": {"kind": signal[0], "quote": signal[1]} if signal else None,
+            "dialogue_signal": None,
         }
     )
-    updated, status = apply_extraction(raw, text, lead, old_status)
+    updated, status, dialogue_signal = apply_extraction(raw, text, lead, old_status)
     assert status == expected and updated["phone"] == expected_phone
+    assert dialogue_signal is None
     assert lead == before
 
 
@@ -250,7 +252,11 @@ def test_contact_transitions_use_grounded_signals_and_phone_validation(
 def test_invalid_signal_rejects_whole_card(signal):
     lead = empty_lead()
     raw = json.dumps(
-        {"lead_patch": patch(name=set_value("Анна", "Анна")), "contact_signal": signal}
+        {
+            "lead_patch": patch(name=set_value("Анна", "Анна")),
+            "contact_signal": signal,
+            "dialogue_signal": None,
+        }
     )
     with pytest.raises(ValueError):
         apply_extraction(raw, "Анна", lead, "active")
@@ -268,7 +274,12 @@ def test_invalid_signal_rejects_whole_card(signal):
 )
 def test_duplicate_or_extra_extraction_keys_reject_atomically(raw):
     with pytest.raises(ValueError):
-        apply_extraction(raw % json.dumps(patch()), "Анна", empty_lead(), "active")
+        apply_extraction(
+            raw[:-1] % json.dumps(patch()) + ', "dialogue_signal": null}',
+            "Анна",
+            empty_lead(),
+            "active",
+        )
 
 
 @pytest.mark.parametrize("phone", [None, PHONE])
@@ -306,11 +317,11 @@ def test_invalid_contact_state_rejected_without_io(status, phone):
     assert dialogue.state() == before
 
 
-def test_current_card_precedes_reply_and_refusal_survives_trimmed_history():
+def test_current_card_precedes_reply_and_corrections_survive_trimmed_history():
     requests, contexts = [], []
     step = 0
     turns = [
-        ("телефон не оставлю", {}, {"kind": "refuse", "quote": "телефон не оставлю"}),
+        ("Начинаю выбирать", {}, None),
         ("пока выбираю", {}, None),
         ("Сколько стоит?", {}, None),
         (
@@ -343,11 +354,9 @@ def test_current_card_precedes_reply_and_refusal_survives_trimmed_history():
         contexts.append(context)
         assert "phone" not in context["lead"]
         assert context["extraction_status"] == "success"
-        assert context["contact_status"] == ("contact_refused" if step < 3 else "phone_received")
+        assert context["contact_status"] == ("active" if step < 3 else "phone_received")
         if step == 2:
-            assert "телефон не оставлю" not in json.dumps(
-                payload["messages"][1:], ensure_ascii=False
-            )
+            assert "Начинаю выбирать" not in json.dumps(payload["messages"][1:], ensure_ascii=False)
         return response(text="Ответ")
 
     async def run():

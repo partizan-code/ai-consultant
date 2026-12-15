@@ -48,7 +48,13 @@ def test_single_route_auth_selected_model_history_costs_and_isolation(tmp_path, 
         assert payload["model"] == "openai/synthetic-selected"
         if "response_format" in payload:
             return response(
-                text=json.dumps({"lead_patch": empty_state()["lead"], "contact_signal": None}),
+                text=json.dumps(
+                    {
+                        "lead_patch": empty_state()["lead"],
+                        "contact_signal": None,
+                        "dialogue_signal": None,
+                    }
+                ),
                 number=3,
             )
         if with_skill and payload["tool_choice"] == "auto":
@@ -151,7 +157,13 @@ def test_existing_optional_snapshot_is_read_once_and_kept_out_of_diagnostics(tmp
         if "response_format" in payload:
             assert "SYNTHETIC-DELIVERY-7391" not in request.content.decode()
             return response(
-                text=json.dumps({"lead_patch": empty_state()["lead"], "contact_signal": None}),
+                text=json.dumps(
+                    {
+                        "lead_patch": empty_state()["lead"],
+                        "contact_signal": None,
+                        "dialogue_signal": None,
+                    }
+                ),
                 number=3,
             )
         if payload["tool_choice"] == "auto":

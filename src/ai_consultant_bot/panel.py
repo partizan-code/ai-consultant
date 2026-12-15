@@ -388,6 +388,8 @@ def show_messages(
                 )
                 if chat_id == -1 and role == "assistant":
                     show_agent_work(message.get("trace"))
+            if chat_id == -1 and role == "user" and message.get("trace") is not None:
+                show_agent_work(message["trace"])
     if initialize_scroll:
         with st.container(key="chat_scroll_init"):
             revision = st.session_state.get("chat_scroll_revision", 0)
