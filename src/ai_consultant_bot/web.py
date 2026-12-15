@@ -170,7 +170,9 @@ def create_app(
         except ValueError:
             raise HTTPException(400, "Invalid test dialogue state") from None
         # Request-local state only: no client records, jobs or connector calls.
-        reply, trace = await dialogue.reply(payload["text"], request.app.state.openrouter)
+        reply, trace = await dialogue.reply(
+            payload["text"], request.app.state.openrouter, extract_client_card=True
+        )
         return {
             "reply": reply,
             "state": dialogue.state(),

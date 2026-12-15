@@ -12,12 +12,35 @@ import streamlit as st
 from streamlit.delta_generator import DeltaGenerator
 
 from ai_consultant_bot.ai_core import empty_state
+from ai_consultant_bot.ai_core.lead_extraction import EXTRACTION_TIMEOUT, empty_lead
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.panel_client import PanelError, admin_request
+from ai_consultant_bot.phones import format_phone
+
+LEAD_LABELS = {
+    "name": "Имя",
+    "phone": "Телефон",
+    "furniture_type": "Мебель",
+    "dimensions": "Размеры",
+    "budget": "Бюджет",
+    "city": "Город",
+    "purchase_time": "Срок покупки",
+}
 
 TEST_CHAT_ID = "test"
 AGENT_STATUS_LABELS = {"success": "Успешно", "failed": "Ошибка"}
-LLM_STAGE_LABELS = {"v2_round_1": "Раунд 1", "v2_round_2": "Раунд 2"}
+LLM_STAGE_LABELS = {
+    "v2_round_1": "Раунд 1",
+    "v2_round_2": "Раунд 2",
+    "lead_extraction": "Карточка клиента",
+}
+EXTRACTION_STATUS_LABELS = {
+    "success": "Успешно",
+    "failed": "Ошибка извлечения",
+    "timeout": "Превышено время извлечения",
+    "invalid_response": "Некорректный ответ",
+    "skipped": "Пропущено",
+}
 USAGE_STATUS_LABELS = {
     "available": "Доступен",
     "partial": "Частичный",
@@ -75,6 +98,8 @@ def show_agent_work(trace: dict | None) -> None:
 def show_v2_work(trace: dict) -> None:
     st.text("Модель: " + trace["model"])
     st.text("Итог: " + AGENT_STATUS_LABELS.get(trace["status"], trace["status"]))
+    if extraction := trace.get("lead_extraction"):
+        st.text("Карточка клиента: " + EXTRACTION_STATUS_LABELS[extraction["status"]])
     for tool in trace["tools"]:
         if tool["name"] == "load_skill":
             st.text(f"Навык: {tool['skill_id']} · {tool['status']}")
@@ -126,7 +151,12 @@ def show_test_chat(
         )
 
     with client_card.container(border=False, key="client_card"):
-        st.subheader("V2 · текстовый диалог")
+        st.subheader("Карточка клиента")
+        for field, label in LEAD_LABELS.items():
+            with st.container(gap=2):
+                st.caption(label)
+                value = state.get("lead", empty_lead())[field]
+                st.text((format_phone(value) if field == "phone" else value) or "—")
         st.caption("Модель и расходы отображаются в диагностике каждого ответа.")
     with st.container(border=False, key="conversation_window"):
         with st.container(horizontal=True, vertical_alignment="center", key="conversation_header"):
@@ -164,7 +194,9 @@ def show_test_chat(
                     settings,
                     panel_request_timeout=max(
                         settings.panel_request_timeout,
-                        2 * (settings.openrouter_read_timeout + settings.connect_timeout) + 5,
+                        2 * (settings.openrouter_read_timeout + settings.connect_timeout)
+                        + EXTRACTION_TIMEOUT
+                        + 5,
                     ),
                 )
                 now = datetime.now(UTC).isoformat()

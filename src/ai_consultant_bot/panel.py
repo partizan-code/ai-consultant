@@ -13,19 +13,15 @@ import streamlit as st
 from streamlit.delta_generator import DeltaGenerator
 
 from ai_consultant_bot.config import Settings, load_settings
-from ai_consultant_bot.model_sandbox_panel import TEST_CHAT_ID, show_agent_work, show_test_chat
+from ai_consultant_bot.model_sandbox_panel import (
+    LEAD_LABELS,
+    TEST_CHAT_ID,
+    show_agent_work,
+    show_test_chat,
+)
 from ai_consultant_bot.panel_client import PanelError, admin_request
 from ai_consultant_bot.phones import format_phone
 
-LEAD_LABELS = {
-    "name": "Имя",
-    "phone": "Телефон",
-    "furniture_type": "Мебель",
-    "dimensions": "Размеры",
-    "budget": "Бюджет",
-    "city": "Город",
-    "purchase_time": "Срок покупки",
-}
 STATUS_LABELS = {
     "sent": "Принят каналом",
     "failed": "Ошибка",

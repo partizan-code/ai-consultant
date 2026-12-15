@@ -11,6 +11,12 @@ from ai_consultant_bot.ai_core.knowledge import (
     READ_KNOWLEDGE_TOOL,
     V2KnowledgeDocument,
 )
+from ai_consultant_bot.ai_core.lead_extraction import (
+    empty_lead,
+    extract_lead,
+    last_question,
+    validate_lead,
+)
 from ai_consultant_bot.ai_core.skills import (
     SKILL_DESCRIPTION,
     SKILL_ID,
@@ -49,6 +55,7 @@ def empty_state() -> dict:
     return {
         "engine": "v2",
         "history": [],
+        "lead": empty_lead(),
         "conversation_id": uuid4().hex,
         "session_id": uuid4().hex,
         "session_generation": 0,
@@ -76,7 +83,7 @@ class V2Dialogue:
     def restore(self, state: object) -> None:
         if (
             not isinstance(state, dict)
-            or set(state) != set(self._state)
+            or set(state) not in (set(self._state), set(self._state) - {"lead"})
             or state["engine"] != "v2"
             or type(state["session_generation"]) is not int
             or state["session_generation"] < 0
@@ -112,7 +119,9 @@ class V2Dialogue:
             total += len(item["text"])
         if total > self.settings.history_context_chars:
             raise ValueError("V2 history exceeds context limit")
+        validate_lead(state.get("lead", empty_lead()))
         self._state = deepcopy(state)
+        self._state.setdefault("lead", empty_lead())
 
     def state(self) -> dict:
         return deepcopy(self._state)
@@ -130,13 +139,16 @@ class V2Dialogue:
             del history[:2]
         return history
 
-    async def reply(self, text: str, client: OpenRouterClient) -> tuple[str, dict]:
+    async def reply(
+        self, text: str, client: OpenRouterClient, *, extract_client_card: bool = False
+    ) -> tuple[str, dict]:
         text = text.strip()
         if not text or len(text) > self.settings.history_context_chars:
             raise ValueError("Invalid V2 message")
         if not self.settings.default_model.startswith("openai/"):
             raise APIError("ai_core", "v2_incompatible_model")
         before = self.state()
+        validate_lead(before["lead"])
         history = self._trim_pairs(
             self._state["history"], reserve_chars=len(text), reserve_messages=1
         )
@@ -162,6 +174,7 @@ class V2Dialogue:
         calls: list[tuple[str, ModelUsage]] = []
         tools = []
         request_id = uuid4().hex
+        extraction_status = "skipped"
 
         def trace(status: str) -> dict:
             return {
@@ -170,6 +183,7 @@ class V2Dialogue:
                 "model": self.settings.default_model,
                 "status": status,
                 "tools": tools,
+                "lead_extraction": {"status": extraction_status},
                 **usage_trace(calls),
             }
 
@@ -232,6 +246,18 @@ class V2Dialogue:
             raise V2Error(error.code, trace("failed")) from None
         except (OSError, UnicodeError):
             raise V2Error("v2_skill_unavailable", trace("failed")) from None
+        lead = before["lead"]
+        if extract_client_card:
+            lead, extraction_status, extraction_usage = await extract_lead(
+                client,
+                model=self.settings.default_model,
+                text=text,
+                previous_question=last_question(before["history"][-1]["text"])
+                if before["history"]
+                else None,
+                lead=lead,
+            )
+            calls.append(("lead_extraction", extraction_usage))
         if self.state() != before:
             raise V2Error("test_dialogue_superseded", trace("failed"))
         self._state["history"] = self._trim_pairs(
@@ -241,4 +267,5 @@ class V2Dialogue:
                 {"direction": "outgoing", "text": reply},
             ]
         )
+        self._state["lead"] = lead
         return reply, trace("success")

@@ -119,7 +119,9 @@ def test_panel_v2_shows_document_id_status_and_round_costs(
     assert "Общая стоимость: $0.03 USD" in texts
 
 
-@pytest.mark.parametrize("stale", ["engine", "session", "conversation", "generation", "reset"])
+@pytest.mark.parametrize(
+    "stale", ["engine", "session", "conversation", "generation", "reset", "revision"]
+)
 def test_panel_v2_discards_stale_results(backend, monkeypatch, stale):
     app = panel()
     app.button(key="test_chat_tab").click().run()
@@ -138,6 +140,11 @@ def test_panel_v2_discards_stale_results(backend, monkeypatch, stale):
             from ai_consultant_bot.model_sandbox_panel import reset_test_chat
 
             reset_test_chat()
+        elif stale == "revision":
+            import streamlit as st
+
+            st.session_state["test_chat_revision"] += 1
+        state["lead"]["name"] = "Поздняя карточка"
         return {
             "reply": "Поздний ответ",
             "state": state,
@@ -150,6 +157,69 @@ def test_panel_v2_discards_stale_results(backend, monkeypatch, stale):
     button(app, "Отправить сообщение").click().run()
     assert not app.exception
     assert app.session_state["test_chat_messages"] == []
+    assert app.session_state["test_chat_state"]["lead"]["name"] is None
+
+
+def test_panel_card_seven_fields_persistence_phone_failure_and_reset(backend, monkeypatch):
+    from ai_consultant_bot.ai_core.lead_extraction import EXTRACTION_TIMEOUT, empty_lead
+    from ai_consultant_bot.model_sandbox_panel import LEAD_LABELS
+
+    replies = []
+    filled = {
+        "name": "Анна",
+        "phone": "+375294911911",
+        "furniture_type": "диван угловой",
+        "dimensions": "350 х 120",
+        "budget": "6000 BYN",
+        "city": "Слуцк",
+        "purchase_time": "3 мес",
+    }
+
+    def reply(settings, method, path, payload):
+        assert settings.panel_request_timeout >= (
+            2 * (settings.connect_timeout + settings.openrouter_read_timeout)
+            + EXTRACTION_TIMEOUT
+            + 5
+        )
+        state = deepcopy(payload["state"])
+        if replies:
+            assert state["lead"] == filled
+        state["lead"] = filled
+        state["history"] += [
+            {"direction": "incoming", "text": payload["text"]},
+            {"direction": "outgoing", "text": "Готовый ответ"},
+        ]
+        diagnostics = trace()
+        diagnostics["lead_extraction"] = {"status": "failed" if replies else "success"}
+        replies.append(payload)
+        return {
+            "reply": "Готовый ответ",
+            "state": state,
+            "model": "openai/synthetic",
+            "trace": diagnostics,
+        }
+
+    monkeypatch.setattr("ai_consultant_bot.model_sandbox_panel.admin_request", reply)
+    app = panel()
+    app.button(key="test_chat_tab").click().run()
+    assert all(
+        label in [caption.value for caption in app.caption] for label in LEAD_LABELS.values()
+    )
+    assert [item.value for item in app.text].count("—") == 7
+    for text in ("Сведения клиента", "Продолжение"):
+        app.text_area[0].set_value(text)
+        button(app, "Отправить сообщение").click().run()
+        assert not app.exception
+        assert app.session_state["test_chat_state"]["lead"] == filled
+        texts = [item.value for item in app.text]
+        assert "+375 29 491-19-11" in texts
+        assert all(value in texts for key, value in filled.items() if key != "phone")
+    assert "Карточка клиента: Ошибка извлечения" in texts
+    assert len(app.chat_message) == 4
+    app.button(key="test_chat_reset").click().run()
+    assert app.session_state["test_chat_state"]["lead"] == empty_lead()
+    assert not app.chat_message and not app.table
+    assert [item.value for item in app.text].count("—") == 7
 
 
 def test_reset_discards_late_error_and_its_cost_display(backend, monkeypatch):

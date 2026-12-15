@@ -46,6 +46,8 @@ def test_single_route_auth_selected_model_history_costs_and_isolation(tmp_path, 
         payload = json.loads(request.content)
         requests.append(payload)
         assert payload["model"] == "openai/synthetic-selected"
+        if "response_format" in payload:
+            return response(text=json.dumps(empty_state()["lead"]), number=3)
         if with_skill and payload["tool_choice"] == "auto":
             return response(calls=[tool_call()])
         return response(number=2 if with_skill else 1)
@@ -83,9 +85,9 @@ def test_single_route_auth_selected_model_history_costs_and_isolation(tmp_path, 
                     {"direction": "outgoing", "text": "Здравствуйте!"},
                 ]
                 assert data["state"]["session_id"] == state["session_id"]
-                assert len(requests) == (2 if with_skill else 1)
+                assert len(requests) == (3 if with_skill else 2)
                 assert data["trace"]["usage_summary"]["total_cost_usd"] == (
-                    0.003 if with_skill else 0.001
+                    0.006 if with_skill else 0.004
                 )
                 assert data["trace"]["tools"] == (
                     [{"name": "load_skill", "skill_id": "online-communication", "status": "loaded"}]
@@ -96,7 +98,7 @@ def test_single_route_auth_selected_model_history_costs_and_isolation(tmp_path, 
                     PATH, headers=HEADERS, json={"text": "Продолжение", "state": data["state"]}
                 )
                 assert follow_up.status_code == 200
-                assert requests[-1]["messages"][1:3] == [
+                assert requests[-2]["messages"][1:3] == [
                     {"role": "user", "content": "Вопрос"},
                     {"role": "assistant", "content": "Здравствуйте!"},
                 ]
@@ -140,6 +142,9 @@ def test_existing_optional_snapshot_is_read_once_and_kept_out_of_diagnostics(tmp
         payload = json.loads(request.content)
         requests.append(payload)
         assert "UNUSED-SHARED-SOURCE" not in request.content.decode()
+        if "response_format" in payload:
+            assert "SYNTHETIC-DELIVERY-7391" not in request.content.decode()
+            return response(text=json.dumps(empty_state()["lead"]), number=3)
         if payload["tool_choice"] == "auto":
             assert "SYNTHETIC-DELIVERY-7391" not in request.content.decode()
             return response(calls=[read_call(), tool_call("skill_1")])
@@ -169,7 +174,7 @@ def test_existing_optional_snapshot_is_read_once_and_kept_out_of_diagnostics(tmp
                         "document_id": "delivery-by",
                         "status": "read",
                     }
-                    assert trace["usage_summary"]["total_cost_usd"] == 0.003
+                    assert trace["usage_summary"]["total_cost_usd"] == 0.006
                     assert "SYNTHETIC-DELIVERY-7391" not in json.dumps(trace)
                 assert reads == [source]
                 result = await client.get("/admin/settings", headers=HEADERS)

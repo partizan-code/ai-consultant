@@ -217,3 +217,56 @@ class OpenRouterClient:
         return ToolCompletionResult(
             None if calls else content.strip(), tuple(calls), assistant, usage
         )
+
+    async def complete_structured(
+        self, messages: list[ChatMessage], *, model: str, name: str, schema: dict
+    ) -> CompletionResult:
+        """One strict Chat Completions request, without tools, retries or JSON fallback."""
+        key = self._settings.openrouter_api_key
+        if not key or any(char.isspace() for char in key):
+            raise APIError("openrouter", "missing_or_invalid_api_key")
+        if not model.strip() or not messages:
+            raise ValueError("A model and at least one message are required")
+        try:
+            data = await request_json(
+                self._http,
+                "openrouter",
+                "POST",
+                "chat/completions",
+                headers={"Authorization": f"Bearer {key}"},
+                body={
+                    "model": model,
+                    "messages": messages,
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {"name": name, "strict": True, "schema": schema},
+                    },
+                    "provider": {"require_parameters": True},
+                    "max_completion_tokens": self._settings.max_completion_tokens,
+                    "stream": False,
+                    "usage": {"include": True},
+                },
+            )
+        except APIError as error:
+            raise CompletionAPIError(error, ModelUsage()) from None
+        usage = extract_model_usage(data)
+        try:
+            if not isinstance(data, dict) or "error" in data:
+                raise ValueError
+            choice = data["choices"][0]
+            message = choice["message"]
+            text = message["content"]
+            if (
+                choice["finish_reason"] != "stop"
+                or message["role"] != "assistant"
+                or message.get("refusal")
+                or message.get("tool_calls")
+                or not isinstance(text, str)
+                or not text.strip()
+            ):
+                raise ValueError
+        except (KeyError, IndexError, TypeError, AttributeError, ValueError):
+            raise CompletionAPIError(
+                APIError("openrouter", "invalid_structured_response"), usage
+            ) from None
+        return CompletionResult(text, usage)
