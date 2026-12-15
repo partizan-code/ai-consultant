@@ -47,7 +47,10 @@ def test_single_route_auth_selected_model_history_costs_and_isolation(tmp_path, 
         requests.append(payload)
         assert payload["model"] == "openai/synthetic-selected"
         if "response_format" in payload:
-            return response(text=json.dumps(empty_state()["lead"]), number=3)
+            return response(
+                text=json.dumps({"lead_patch": empty_state()["lead"], "contact_signal": None}),
+                number=3,
+            )
         if with_skill and payload["tool_choice"] == "auto":
             return response(calls=[tool_call()])
         return response(number=2 if with_skill else 1)
@@ -98,7 +101,10 @@ def test_single_route_auth_selected_model_history_costs_and_isolation(tmp_path, 
                     PATH, headers=HEADERS, json={"text": "Продолжение", "state": data["state"]}
                 )
                 assert follow_up.status_code == 200
-                assert requests[-2]["messages"][1:3] == [
+                dialogue_request = next(
+                    item for item in reversed(requests) if item.get("tool_choice") == "auto"
+                )
+                assert dialogue_request["messages"][1:3] == [
                     {"role": "user", "content": "Вопрос"},
                     {"role": "assistant", "content": "Здравствуйте!"},
                 ]
@@ -144,7 +150,10 @@ def test_existing_optional_snapshot_is_read_once_and_kept_out_of_diagnostics(tmp
         assert "UNUSED-SHARED-SOURCE" not in request.content.decode()
         if "response_format" in payload:
             assert "SYNTHETIC-DELIVERY-7391" not in request.content.decode()
-            return response(text=json.dumps(empty_state()["lead"]), number=3)
+            return response(
+                text=json.dumps({"lead_patch": empty_state()["lead"], "contact_signal": None}),
+                number=3,
+            )
         if payload["tool_choice"] == "auto":
             assert "SYNTHETIC-DELIVERY-7391" not in request.content.decode()
             return response(calls=[read_call(), tool_call("skill_1")])

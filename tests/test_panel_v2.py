@@ -145,6 +145,7 @@ def test_panel_v2_discards_stale_results(backend, monkeypatch, stale):
 
             st.session_state["test_chat_revision"] += 1
         state["lead"]["name"] = "Поздняя карточка"
+        state["contact_status"] = "contact_refused"
         return {
             "reply": "Поздний ответ",
             "state": state,
@@ -158,6 +159,7 @@ def test_panel_v2_discards_stale_results(backend, monkeypatch, stale):
     assert not app.exception
     assert app.session_state["test_chat_messages"] == []
     assert app.session_state["test_chat_state"]["lead"]["name"] is None
+    assert app.session_state["test_chat_state"]["contact_status"] == "active"
 
 
 def test_panel_card_seven_fields_persistence_phone_failure_and_reset(backend, monkeypatch):
@@ -185,6 +187,7 @@ def test_panel_card_seven_fields_persistence_phone_failure_and_reset(backend, mo
         if replies:
             assert state["lead"] == filled
         state["lead"] = filled
+        state["contact_status"] = "phone_received"
         state["history"] += [
             {"direction": "incoming", "text": payload["text"]},
             {"direction": "outgoing", "text": "Готовый ответ"},
@@ -212,14 +215,58 @@ def test_panel_card_seven_fields_persistence_phone_failure_and_reset(backend, mo
         assert not app.exception
         assert app.session_state["test_chat_state"]["lead"] == filled
         texts = [item.value for item in app.text]
+        assert "Телефон получен" in [item.value for item in app.caption]
         assert "+375 29 491-19-11" in texts
         assert all(value in texts for key, value in filled.items() if key != "phone")
     assert "Карточка клиента: Ошибка извлечения" in texts
     assert len(app.chat_message) == 4
     app.button(key="test_chat_reset").click().run()
     assert app.session_state["test_chat_state"]["lead"] == empty_lead()
+    assert app.session_state["test_chat_state"]["contact_status"] == "active"
+    assert "Контакт не получен" in [item.value for item in app.caption]
     assert not app.chat_message and not app.table
     assert [item.value for item in app.text].count("—") == 7
+
+
+def test_panel_displays_eight_skill_ids_three_cost_stages_and_refusal(backend, monkeypatch):
+    from ai_consultant_bot.ai_core.skills import SKILLS
+
+    batches = [list(SKILLS)[:4], list(SKILLS)[4:]]
+
+    def reply(settings, method, path, payload):
+        diagnostics = trace()
+        diagnostics["tools"] = [
+            {"name": "load_skill", "skill_id": key, "status": "loaded"} for key in batches.pop(0)
+        ]
+        diagnostics["lead_extraction"] = {"status": "success"}
+        diagnostics.update(
+            usage_trace(
+                [
+                    ("lead_extraction", ModelUsage(cost_usd=0.01)),
+                    ("v2_round_1", ModelUsage(cost_usd=0.02)),
+                    ("v2_round_2", ModelUsage(cost_usd=0.03)),
+                ]
+            )
+        )
+        state = deepcopy(payload["state"])
+        state["contact_status"] = "contact_refused"
+        return {"reply": "Ответ", "state": state, "model": "openai/synthetic", "trace": diagnostics}
+
+    monkeypatch.setattr("ai_consultant_bot.model_sandbox_panel.admin_request", reply)
+    app = panel()
+    app.button(key="test_chat_tab").click().run()
+    for text in ("телефон не оставлю", "Сколько стоит?"):
+        app.text_area[0].set_value(text)
+        button(app, "Отправить сообщение").click().run()
+        assert not app.exception
+    assert "Отказ от контакта" in [item.value for item in app.caption]
+    texts = [item.value for item in app.text]
+    assert all(f"Навык: {key} · loaded" in texts for key in SKILLS)
+    assert len(app.table) == 2 and all(len(table.value) == 3 for table in app.table)
+    assert all(item.value != "Телефон получен" for item in app.caption)
+    app.button(key="test_chat_reset").click().run()
+    assert "Контакт не получен" in [item.value for item in app.caption]
+    assert not app.table
 
 
 def test_reset_discards_late_error_and_its_cost_display(backend, monkeypatch):

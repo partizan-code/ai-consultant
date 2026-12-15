@@ -9,7 +9,7 @@ import pytest
 
 from ai_consultant_bot.ai_core import V2Dialogue, V2Error, empty_state
 from ai_consultant_bot.ai_core.lead_extraction import (
-    LEAD_PATCH_SCHEMA,
+    EXTRACTION_SCHEMA,
     apply_patch,
     empty_lead,
 )
@@ -29,8 +29,9 @@ def set_value(value, quote):
     return {"op": "set", "value": value, "quote": quote}
 
 
-def patch_response(changes=None, *, number=3):
-    return response(text=json.dumps(patch(**(changes or {})), ensure_ascii=False), number=number)
+def patch_response(changes=None, *, signal=None, number=3):
+    body = {"lead_patch": patch(**(changes or {})), "contact_signal": signal}
+    return response(text=json.dumps(body, ensure_ascii=False), number=number)
 
 
 def apply(text, lead=None, **changes):
@@ -245,13 +246,14 @@ def test_legacy_state_restores_empty_card_and_reset_clears_all_fields():
     assert dialogue.state()["lead"] == empty_lead()
     current = dialogue.state()
     current["lead"] = patch(name="Анна", phone="+375294911911", dimensions="350 х 120")
+    current["contact_status"] = "phone_received"
     dialogue.restore(current)
     dialogue.reset()
     assert dialogue.state()["lead"] == empty_lead() and not dialogue.state()["history"]
 
 
 @pytest.mark.parametrize("with_tools", [False, True])
-def test_api_extracts_once_after_success_with_strict_schema_usage_and_isolation(
+def test_api_extracts_once_before_reply_with_strict_schema_usage_and_isolation(
     tmp_path, with_tools
 ):
     requests = []
@@ -274,9 +276,9 @@ def test_api_extracts_once_after_success_with_strict_schema_usage_and_isolation(
             assert body["response_format"] == {
                 "type": "json_schema",
                 "json_schema": {
-                    "name": "lead_patch",
+                    "name": "lead_extraction",
                     "strict": True,
-                    "schema": LEAD_PATCH_SCHEMA,
+                    "schema": EXTRACTION_SCHEMA,
                 },
             }
             assert body["provider"] == {"require_parameters": True}
@@ -296,7 +298,9 @@ def test_api_extracts_once_after_success_with_strict_schema_usage_and_isolation(
                 )
             )
             return patch_response({"name": set_value("Анна", "Анна")})
-        if with_tools and len(requests) == 1:
+        assert len(requests) >= 2
+        assert '"name": "Анна"' in body["messages"][0]["content"]
+        if with_tools and len(requests) == 2:
             return response(calls=[tool_call()])
         return response(number=2 if with_tools else 1)
 
@@ -324,7 +328,7 @@ def test_api_extracts_once_after_success_with_strict_schema_usage_and_isolation(
                 assert data["trace"]["usage_summary"]["total_input_tokens"] == (
                     60 if with_tools else 40
                 )
-                assert data["trace"]["llm_calls"][-1]["stage"] == "lead_extraction"
+                assert data["trace"]["llm_calls"][0]["stage"] == "lead_extraction"
                 assert "Анна" not in json.dumps(data["trace"], ensure_ascii=False)
             with open_database(settings.database_path, timeout=1) as db:
                 for table in (
@@ -401,6 +405,7 @@ def test_failed_extraction_preserves_answer_card_and_safe_accounting(
             ) as client:
                 state = empty_state()
                 state["lead"] = patch(name="Анна", phone="+375294911911")
+                state["contact_status"] = "phone_received"
                 result = await client.post(
                     PATH, headers=HEADERS, json={"text": "Продолжение", "state": state}
                 )
@@ -415,7 +420,7 @@ def test_failed_extraction_preserves_answer_card_and_safe_accounting(
                 assert "Анна" not in json.dumps(diagnostics, ensure_ascii=False)
                 known = failure in {"schema", "duplicate", "refusal", "length", "empty"}
                 assert diagnostics["usage_summary"]["cost_complete"] is known
-                assert diagnostics["llm_calls"][-1]["cost_usd"] == (0.002 if known else None)
+                assert diagnostics["llm_calls"][0]["cost_usd"] == (0.002 if known else None)
         assert len(requests) == 2
 
     asyncio.run(run())
@@ -526,18 +531,27 @@ def test_api_card_accumulates_between_turns_and_fresh_session_is_empty(tmp_path)
     asyncio.run(run())
 
 
-def test_generation_failure_skips_extraction():
+def test_generation_failure_discards_candidate_but_keeps_extraction_usage():
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return patch_response({"phone": set_value("+375294911911", "+375294911911")})
+        return httpx.Response(502)
+
     async def run():
         settings = Settings(openrouter_api_key="synthetic")
         dialogue = V2Dialogue(settings)
         before = dialogue.state()
-        async with OpenRouterClient(
-            settings, transport=httpx.MockTransport(lambda request: httpx.Response(502))
-        ) as client:
+        async with OpenRouterClient(settings, transport=httpx.MockTransport(handler)) as client:
             with pytest.raises(V2Error) as caught:
-                await dialogue.reply("Вопрос", client, extract_client_card=True)
+                await dialogue.reply("+375294911911", client, extract_client_card=True)
         assert dialogue.state() == before
-        assert caught.value.usage_trace["lead_extraction"] == {"status": "skipped"}
-        assert len(caught.value.usage_trace["llm_calls"]) == 1
+        trace = caught.value.usage_trace
+        assert trace["lead_extraction"] == {"status": "success"}
+        assert [call["stage"] for call in trace["llm_calls"]] == ["lead_extraction", "v2_round_1"]
+        assert trace["usage_summary"]["known_cost_usd"] == 0.003
+        assert len(requests) == 2
 
     asyncio.run(run())

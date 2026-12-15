@@ -55,6 +55,13 @@ budget: положительный amount, currency — трёхбуквенны
 Явно названную валюту сохраняй без пересчёта (USD, EUR, RUB и т.д.).
 purchase_time: строка «N мес», «N дней», «N нед», «N лет» (также «сейчас»).
 «Через 3 месяца» => «3 мес». «Пока не знаю» само по себе не отзывает известный срок.
+
+Верни объект с обязательными ключами lead_patch и contact_signal. В lead_patch сохрани правила извлечения семи полей и точных цитат. Извлечение не оценивает покупателя и не принимает решение о передаче менеджеру.
+
+contact_signal=null, если в текущей реплике нет явного изменения отношения к передаче телефона или контакту.
+kind=refuse — только явный отказ предоставить телефон, просьба не связываться по телефону или явный отзыв разрешения/удаление телефона. Например: «телефон не оставлю», «не звоните мне», «удали мой номер». Не считать отказом молчание, пропуск вопроса, недостаток номера, фразы «пока выбираю», «как-нибудь потом», неизвестный бюджет, вопрос о цене, короткий ответ или раздражение без выраженного отказа от контакта. Явное пожелание «только здесь, по телефону общаться не хочу» является отказом.
+kind=reopen — только явное изменение решения о контакте в положительную сторону: «я передумал, можно позвонить», «вот мой номер, свяжитесь со мной». Обычное продолжение диалога не является reopen. Предоставление чужого номера, номера заказа, цены и подписанного чужого контакта не является собственным разрешённым телефоном клиента.
+Для любого contact_signal нужна непустая дословная quote именно из текущего сообщения; иначе null. Предыдущий вопрос может прояснять смысл короткого ответа, но не становится источником цитаты. Если одновременно выражен явный запрет на контакт, отдавай приоритет отказу. Не придумывай сигналы.
 """
 
 
@@ -111,6 +118,26 @@ LEAD_PATCH_SCHEMA = _object(
         for field, schema in VALUE_SCHEMAS.items()
     }
 )
+EXTRACTION_SCHEMA = _object(
+    {
+        "lead_patch": LEAD_PATCH_SCHEMA,
+        "contact_signal": _nullable(
+            _object(
+                {
+                    "kind": {"type": "string", "enum": ["refuse", "reopen"]},
+                    "quote": {"type": "string"},
+                }
+            )
+        ),
+    }
+)
+
+
+def validate_contact_status(status: object, lead: dict) -> None:
+    if status not in ("active", "phone_received", "contact_refused") or (
+        status != "contact_refused" and (status == "phone_received") != bool(lead["phone"])
+    ):
+        raise ValueError("Invalid V2 contact status")
 
 
 def _number(value: str | int | float) -> str:
@@ -225,6 +252,10 @@ def _normalize_value(
 def apply_patch(raw: str, text: str, lead: dict) -> dict:
     """Reject malformed responses atomically; skip individual ungrounded/invalid values."""
     patch = json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    return _apply_lead_patch(patch, text, lead)
+
+
+def _apply_lead_patch(patch: object, text: str, lead: dict) -> dict:
     if not _validate_shape(patch, LEAD_PATCH_SCHEMA):
         raise ValueError("Invalid lead patch")
     for change in patch.values():
@@ -247,9 +278,40 @@ def apply_patch(raw: str, text: str, lead: dict) -> dict:
     return updated
 
 
+def apply_extraction(raw: str, text: str, lead: dict, contact_status: str) -> tuple[dict, str]:
+    """Validate the entire response before applying evidence-backed local changes."""
+    data = json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    if not _validate_shape(data, EXTRACTION_SCHEMA):
+        raise ValueError("Invalid extraction response")
+    updated = _apply_lead_patch(data["lead_patch"], text, lead)
+    signal = data["contact_signal"]
+    kind = (
+        signal["kind"] if signal and signal["quote"].strip() and signal["quote"] in text else None
+    )
+    phone_change = data["lead_patch"]["phone"]
+    cleared = (
+        phone_change is not None
+        and phone_change["op"] == "clear"
+        and bool(phone_change["quote"].strip())
+        and phone_change["quote"] in text
+    )
+    if kind == "refuse" or cleared:
+        contact_status = "contact_refused"
+    elif kind == "reopen" or contact_status != "contact_refused":
+        contact_status = "phone_received" if updated["phone"] else "active"
+    validate_contact_status(contact_status, updated)
+    return updated, contact_status
+
+
 async def extract_lead(
-    client: OpenRouterClient, *, model: str, text: str, previous_question: str | None, lead: dict
-) -> tuple[dict, str, ModelUsage]:
+    client: OpenRouterClient,
+    *,
+    model: str,
+    text: str,
+    previous_question: str | None,
+    lead: dict,
+    contact_status: str,
+) -> tuple[dict, str, str, ModelUsage]:
     """Only status/accounting escape on failure; response content is never diagnostic."""
     usage = ModelUsage()
     context = {"current_message": text}
@@ -263,17 +325,17 @@ async def extract_lead(
                     {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
                 ],
                 model=model,
-                name="lead_patch",
-                schema=LEAD_PATCH_SCHEMA,
+                name="lead_extraction",
+                schema=EXTRACTION_SCHEMA,
             )
             usage = result.usage
-            updated = apply_patch(result.text, text, lead)
+            updated, updated_status = apply_extraction(result.text, text, lead, contact_status)
     except CompletionAPIError as error:
-        return lead, "failed", error.usage
+        return lead, contact_status, "failed", error.usage
     except APIError:
-        return lead, "failed", usage
+        return lead, contact_status, "failed", usage
     except TimeoutError:
-        return lead, "timeout", usage
+        return lead, contact_status, "timeout", usage
     except (ValueError, RecursionError):
-        return lead, "invalid_response", usage
-    return updated, "success", usage
+        return lead, contact_status, "invalid_response", usage
+    return updated, updated_status, "success", usage

@@ -26,6 +26,11 @@ LEAD_LABELS = {
     "city": "Город",
     "purchase_time": "Срок покупки",
 }
+CONTACT_STATUS_LABELS = {
+    "active": "Контакт не получен",
+    "phone_received": "Телефон получен",
+    "contact_refused": "Отказ от контакта",
+}
 
 TEST_CHAT_ID = "test"
 AGENT_STATUS_LABELS = {"success": "Успешно", "failed": "Ошибка"}
@@ -152,6 +157,10 @@ def show_test_chat(
 
     with client_card.container(border=False, key="client_card"):
         st.subheader("Карточка клиента")
+        contact_status = state.get(
+            "contact_status", "phone_received" if state.get("lead", {}).get("phone") else "active"
+        )
+        st.caption(CONTACT_STATUS_LABELS[contact_status])
         for field, label in LEAD_LABELS.items():
             with st.container(gap=2):
                 st.caption(label)

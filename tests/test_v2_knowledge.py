@@ -143,8 +143,7 @@ def test_v2_unavailable_snapshot_keeps_skill_only_and_logs_safe_reason(
 
     def handler(request):
         payload = json.loads(request.content)
-        assert "read_knowledge" not in request.content.decode()
-        assert "delivery-by" not in request.content.decode()
+        assert "Доступные документы:" not in payload["messages"][0]["content"]
         assert [tool["function"]["name"] for tool in payload["tools"]] == ["load_skill"]
         return response()
 

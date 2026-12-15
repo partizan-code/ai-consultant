@@ -114,6 +114,11 @@ def test_v2_direct_and_tool_rounds_preserve_protocol_and_usage(count):
             )
         ],
         [tool_call(arguments='{"skill_id":4}')],
+        [tool_call(arguments='{"skill_id":null}')],
+        [tool_call(arguments='{"skill_id":["online-communication"]}')],
+        [tool_call(arguments='{"skill_id":"unknown"}')],
+        [tool_call(arguments='{"skill_id":"."}')],
+        [tool_call(arguments='{"skill_id":".."}')],
         [tool_call(arguments="[]")],
         [tool_call(arguments="{")],
         [tool_call(), tool_call()],
