@@ -10,8 +10,6 @@ Type=simple
 User=ai-consultant-%i
 Group=ai-consultant-%i
 WorkingDirectory=/srv/ai-consultant/%i/current
-Environment=APP_ENV=%i
-Environment=AI_CONSULTANT_ENV_FILE=/etc/ai-consultant/%i.env
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=HOME=/var/lib/ai-consultant/%i

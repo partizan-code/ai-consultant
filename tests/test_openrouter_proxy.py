@@ -1,7 +1,6 @@
 """Proxy routing checks with the network connection boundary replaced before any I/O."""
 
 import asyncio
-from pathlib import Path
 
 import httpx
 import pytest
@@ -74,33 +73,6 @@ def test_injected_transport_keeps_control_with_proxy_configured(
             transport=httpx.MockTransport(handler),
         ) as router:
             assert await router.complete([{"role": "user", "content": "Synthetic"}]) == "Synthetic"
-
-    asyncio.run(run())
-    assert connection_attempts == []
-
-
-@pytest.mark.parametrize("inject_transport", [False, True])
-def test_staging_proxy_cannot_bypass_disabled_transport(
-    tmp_path: Path,
-    inject_transport: bool,
-    connection_attempts: list[tuple[str, int]],
-) -> None:
-    def forbidden(request: httpx.Request) -> httpx.Response:
-        pytest.fail("Staging must not reach the injected transport")
-
-    async def run() -> None:
-        async with OpenRouterClient(
-            Settings(
-                environment="staging",
-                database_path=tmp_path / "unused.sqlite3",
-                knowledge_base_path=tmp_path / "knowledge",
-                openrouter_api_key="synthetic",
-                openrouter_proxy_url="http://proxy.example:18080",
-            ),
-            transport=httpx.MockTransport(forbidden) if inject_transport else None,
-        ) as router:
-            with pytest.raises(APIError, match="external_api_disabled"):
-                await router.complete([{"role": "user", "content": "Synthetic"}])
 
     asyncio.run(run())
     assert connection_attempts == []

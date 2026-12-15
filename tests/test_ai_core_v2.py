@@ -8,8 +8,8 @@ from dataclasses import replace
 import httpx
 import pytest
 
-from ai_consultant_bot.ai_core_v2 import V2Dialogue, V2Error
-from ai_consultant_bot.ai_core_v2.skills import load_skill
+from ai_consultant_bot.ai_core import V2Dialogue, V2Error
+from ai_consultant_bot.ai_core.skills import load_skill
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.openrouter import OpenRouterClient
 
@@ -126,7 +126,7 @@ def test_v2_rejects_bad_tool_batches_without_loading_or_changing_history(calls, 
     def forbidden():
         raise AssertionError("Rejected batch must not load a skill")
 
-    monkeypatch.setattr("ai_consultant_bot.ai_core_v2.load_skill", forbidden)
+    monkeypatch.setattr("ai_consultant_bot.ai_core.load_skill", forbidden)
 
     def handler(request):
         requests.append(request)

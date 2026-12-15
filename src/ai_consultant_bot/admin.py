@@ -2,23 +2,9 @@
 
 from __future__ import annotations
 
-import math
-import sqlite3
 from dataclasses import asdict
 from typing import Any
 
-from ai_consultant_bot.ai_core.decision import (
-    DEFAULT_DECISION_CLARIFICATION_POLICY,
-    DEFAULT_DECISION_MULTIPLE_INTENTS_POLICY,
-    DEFAULT_DECISION_POLICY,
-    validate_decision_policy,
-)
-from ai_consultant_bot.ai_core.query_planner import (
-    DEFAULT_KNOWLEDGE_QUERY_PLANNER_PROMPT,
-    validate_query_planner_prompt,
-)
-from ai_consultant_bot.ai_core.sales import DEFAULT_SALES_SYSTEM_PROMPT, validate_sales_prompt
-from ai_consultant_bot.ai_core.support import DEFAULT_SUPPORT_SYSTEM_PROMPT, validate_support_prompt
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.storage import (
     conversation_chat_ids,
@@ -39,116 +25,19 @@ WITH members AS (
 
 def read_settings(settings: Settings) -> dict[str, Any]:
     with open_database(settings.database_path, timeout=settings.database_timeout) as connection:
-        connection.execute("BEGIN")
-        return {
-            "model": get_setting(connection, "model"),
-            "decision_api_model": read_optional_setting(
-                connection, "decision_api_model", settings.decision_api_model
-            ),
-            "decision_min_confidence": float(
-                read_optional_setting(
-                    connection, "decision_min_confidence", str(settings.decision_min_confidence)
-                )
-            ),
-            "support_model": read_optional_setting(connection, "support_model", ""),
-            "decision_policy": read_optional_setting(
-                connection, "decision_policy", DEFAULT_DECISION_POLICY
-            ),
-            "decision_clarification_policy": read_optional_setting(
-                connection, "decision_clarification_policy", DEFAULT_DECISION_CLARIFICATION_POLICY
-            ),
-            "decision_multiple_intents_policy": read_optional_setting(
-                connection,
-                "decision_multiple_intents_policy",
-                DEFAULT_DECISION_MULTIPLE_INTENTS_POLICY,
-            ),
-            "knowledge_query_planner_prompt": read_optional_setting(
-                connection, "knowledge_query_planner_prompt", DEFAULT_KNOWLEDGE_QUERY_PLANNER_PROMPT
-            ),
-            "support_system_prompt": read_support_prompt(connection),
-            "sales_system_prompt": read_optional_setting(
-                connection, "sales_system_prompt", DEFAULT_SALES_SYSTEM_PROMPT
-            ),
-        }
+        return {"model": get_setting(connection, "model")}
 
 
-def read_optional_setting(connection: sqlite3.Connection, key: str, default: str) -> str:
-    try:
-        return get_setting(connection, key)
-    except KeyError:
-        return default
-
-
-def read_support_prompt(connection: sqlite3.Connection) -> str:
-    try:
-        return get_setting(connection, "support_system_prompt")
-    except KeyError:
-        return DEFAULT_SUPPORT_SYSTEM_PROMPT
-
-
-def update_settings(
-    settings: Settings,
-    model: str | None = None,
-    support_system_prompt: str | None = None,
-    decision_api_model: str | None = None,
-    decision_min_confidence: float | None = None,
-    support_model: str | None = None,
-    decision_policy: str | None = None,
-    knowledge_query_planner_prompt: str | None = None,
-    sales_system_prompt: str | None = None,
-    decision_clarification_policy: str | None = None,
-    decision_multiple_intents_policy: str | None = None,
-) -> dict[str, Any]:
-    values = {}
-    for key, value in (
-        ("model", model),
-        ("decision_api_model", decision_api_model),
-        ("support_model", support_model),
-    ):
-        if value is not None:
-            if not isinstance(value, str):
-                raise ValueError("Invalid model identifier")
-            value = value.strip()
-            if (
-                (not value and key in {"model", "decision_api_model"})
-                or len(value) > settings.model_max_chars
-                or any(c.isspace() for c in value)
-            ):
-                raise ValueError("Invalid model identifier")
-            values[key] = value
-    if support_system_prompt is not None:
-        values["support_system_prompt"] = validate_support_prompt(support_system_prompt)
-    if sales_system_prompt is not None:
-        values["sales_system_prompt"] = validate_sales_prompt(sales_system_prompt)
-    if decision_policy is not None:
-        values["decision_policy"] = validate_decision_policy(decision_policy)
-    if decision_clarification_policy is not None:
-        values["decision_clarification_policy"] = validate_decision_policy(
-            decision_clarification_policy
-        )
-    if decision_multiple_intents_policy is not None:
-        values["decision_multiple_intents_policy"] = validate_decision_policy(
-            decision_multiple_intents_policy
-        )
-    if knowledge_query_planner_prompt is not None:
-        values["knowledge_query_planner_prompt"] = validate_query_planner_prompt(
-            knowledge_query_planner_prompt
-        )
-    if decision_min_confidence is not None:
-        if (
-            type(decision_min_confidence) not in (int, float)
-            or not math.isfinite(decision_min_confidence)
-            or not 0 <= decision_min_confidence <= 1
-        ):
-            raise ValueError("Invalid decision confidence threshold")
-        values["decision_min_confidence"] = float(decision_min_confidence)
-    if not values:
-        raise ValueError("Settings are required")
+def update_settings(settings: Settings, model: str) -> dict[str, str]:
+    if not isinstance(model, str):
+        raise ValueError("Invalid model identifier")
+    model = model.strip()
+    if not model or len(model) > settings.model_max_chars or any(c.isspace() for c in model):
+        raise ValueError("Invalid model identifier")
     with open_database(settings.database_path, timeout=settings.database_timeout) as connection:
         with connection:
-            for key, value in values.items():
-                set_setting(connection, key, str(value))
-    return values
+            set_setting(connection, "model", model)
+    return {"model": model}
 
 
 def list_chats(settings: Settings, offset: int = 0) -> dict[str, Any]:
@@ -186,7 +75,7 @@ def list_chats(settings: Settings, offset: int = 0) -> dict[str, Any]:
 
 def chat_detail(settings: Settings, chat_id: int, offset: int = 0) -> dict[str, Any]:
     with open_database(settings.database_path, timeout=settings.database_timeout) as connection:
-        # Keep the snapshot consistent while the worker/webhooks write on other connections.
+        # Keep the snapshot consistent while webhooks write on other connections.
         connection.execute("BEGIN")
         member_ids = conversation_chat_ids(connection, chat_id)
         placeholders = ",".join("?" for _ in member_ids)
@@ -281,12 +170,6 @@ def service_status(settings: Settings) -> dict[str, Any]:
             "calls": [dict(row) for row in rows],
             "last_error": dict(errors) if errors else None,
             "jobs": {row["status"]: row["count"] for row in jobs},
-            "worker_enabled": bool(settings.openrouter_api_key) and settings.external_apis_enabled,
-            "worker_disabled_reason": (
-                "staging"
-                if not settings.external_apis_enabled
-                else "missing_openrouter_key"
-                if not settings.openrouter_api_key
-                else None
-            ),
+            "worker_enabled": False,
+            "worker_disabled_reason": "v2_test_chat_only",
         }

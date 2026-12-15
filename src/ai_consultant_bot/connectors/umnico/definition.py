@@ -38,7 +38,6 @@ def definition(
     def create(values: dict[str, Any]) -> UmnicoClient:
         config = UmnicoConfig(
             **{item.name: values[item.name] for item in fields},
-            external_apis_enabled=settings.external_apis_enabled,
         )
         if values["enabled"] and bool(config.umnico_login) != bool(config.umnico_password):
             raise ValueError("Логин и пароль задаются вместе")

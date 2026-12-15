@@ -15,7 +15,7 @@ from ai_consultant_bot.config import Settings
 from ai_consultant_bot.connectors.umnico import ingest_event
 from ai_consultant_bot.events import history_timestamp, parse_event
 from ai_consultant_bot.messaging import import_history, resolve_chat_route, send_text
-from ai_consultant_bot.storage import claim_next_job, initialize_database, open_database
+from ai_consultant_bot.storage import initialize_database, open_database
 from ai_consultant_bot.umnico import UmnicoClient
 
 
@@ -255,7 +255,7 @@ def test_paused_incoming_does_not_queue_generation(settings: Settings) -> None:
     ingest_event(settings, incoming("second"))
     assert rows(settings, "jobs") == []
     with open_database(settings.database_path, timeout=1) as connection, connection:
-        assert claim_next_job(connection) is None
+        assert connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("end_source,end_cursor", [(0, 0), (0, None), (255, None)])

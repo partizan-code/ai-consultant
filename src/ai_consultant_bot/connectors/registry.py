@@ -71,8 +71,6 @@ class ConnectorRegistry:
 
     @property
     def enabled_ids(self) -> list[str]:
-        if not self.settings.external_apis_enabled:
-            return []
         return [
             key
             for key, entry in self.entries.items()

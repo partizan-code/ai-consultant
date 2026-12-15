@@ -12,21 +12,6 @@ from uuid import uuid4
 import streamlit as st
 from streamlit.delta_generator import DeltaGenerator
 
-from ai_consultant_bot.ai_core.decision import (
-    DECISION_PROMPT_MAX_CHARS,
-    DEFAULT_DECISION_CLARIFICATION_POLICY,
-    DEFAULT_DECISION_MULTIPLE_INTENTS_POLICY,
-    DEFAULT_DECISION_POLICY,
-)
-from ai_consultant_bot.ai_core.query_planner import (
-    DEFAULT_KNOWLEDGE_QUERY_PLANNER_PROMPT,
-    QUERY_PLANNER_PROMPT_MAX_CHARS,
-)
-from ai_consultant_bot.ai_core.sales import DEFAULT_SALES_SYSTEM_PROMPT, SALES_PROMPT_MAX_CHARS
-from ai_consultant_bot.ai_core.support import (
-    DEFAULT_SUPPORT_SYSTEM_PROMPT,
-    SUPPORT_PROMPT_MAX_CHARS,
-)
 from ai_consultant_bot.config import Settings, load_settings
 from ai_consultant_bot.model_sandbox_panel import TEST_CHAT_ID, show_agent_work, show_test_chat
 from ai_consultant_bot.panel_client import PanelError, admin_request
@@ -310,18 +295,6 @@ def show_history_updates(settings: Settings, chat_id: int, history: DeltaGenerat
         st.error(str(error))
 
 
-def change_bot_state(settings: Settings, chat_id: int) -> None:
-    try:
-        admin_request(
-            settings,
-            "POST",
-            f"chats/{chat_id}/pause",
-            {"paused": not st.session_state[f"bot_active_{chat_id}"]},
-        )
-    except PanelError as error:
-        st.session_state[f"bot_state_error_{chat_id}"] = str(error)
-
-
 def show_chat_data(settings: Settings, chat_id: int, client_card: DeltaGenerator) -> None:
     detail = admin_request(settings, "GET", f"chats/{chat_id}")
     st.session_state[f"chat_attempts_{chat_id}"] = detail["attempts"]
@@ -354,20 +327,9 @@ def show_chat_data(settings: Settings, chat_id: int, client_card: DeltaGenerator
                 st.caption(label)
                 value = detail["lead"][key]
                 st.text((format_phone(value) if key == "phone" else value) or "—")
-    paused = bool(detail["chat"]["paused"])
-    # Backend state wins after manual replies, timer updates, and failed changes.
-    st.session_state[f"bot_active_{chat_id}"] = not paused
     with st.container(horizontal=True, vertical_alignment="center", key="conversation_header"):
         st.subheader("Переписка")
-        st.toggle(
-            "Бот отключен" if paused else "Бот активен",
-            key=f"bot_active_{chat_id}",
-            on_change=change_bot_state,
-            args=(settings, chat_id),
-            width=200,
-        )
-    if error := st.session_state.pop(f"bot_state_error_{chat_id}", None):
-        st.error(error)
+        st.caption("Автоответы отключены. Доступна ручная отправка.")
     blocked = detail["reply_block_reason"]
     if blocked:
         if blocked == "ambiguous_direct_route":
@@ -459,10 +421,7 @@ def show_manual_reply(settings: Settings, chat_id: int, pending_message: DeltaGe
             label_visibility="collapsed",
             max_chars=settings.consultation_reply_max_chars,
             key=f"manual_text_{chat_id}_{revision}",
-            placeholder=(
-                "Введите сообщение... Отправка поставит бота на паузу.\n"
-                "Enter — отправить, Shift+Enter — новая строка."
-            ),
+            placeholder=("Введите сообщение...\nEnter — отправить, Shift+Enter — новая строка."),
         )
         # Refresh controls independently so typing is never overwritten by the timer.
         st.fragment(run_every=settings.panel_refresh_interval)(show_manual_updates)(
@@ -491,7 +450,6 @@ def show_manual_updates(
     ):
         with st.container(horizontal=True, width="content"):
             import_history = st.button("Импортировать историю", key=f"history_{chat_id}")
-            selected = st.button("Использовать подсказку") if detail["chat"]["paused"] else False
         submit = st.button(
             "Отправить сообщение",
             key=f"reply_send_{chat_id}",
@@ -506,16 +464,6 @@ def show_manual_updates(
             )
         except PanelError as error:
             st.error(str(error))
-    if selected:
-        try:
-            with st.spinner("Генерация подсказки..."):
-                suggestion = admin_request(settings, "POST", f"chats/{chat_id}/suggestion")
-        except PanelError as error:
-            st.error(str(error))
-            return
-        st.session_state[f"manual_revision_{chat_id}"] = revision + 1
-        st.session_state[f"manual_text_{chat_id}_{revision + 1}"] = suggestion["text"]
-        st.rerun()
     revision_key = f"manual_revision_{chat_id}"
     pending_key = f"manual_attempt_{chat_id}"
     pending = st.session_state.get(pending_key)
@@ -592,9 +540,7 @@ def show_chats(settings: Settings) -> None:
     if chat_id := st.session_state.get("selected_chat_id"):
         with conversation:
             if chat_id == TEST_CHAT_ID:
-                show_test_chat(
-                    settings, client_card, LEAD_LABELS, show_messages, create_chat_history
-                )
+                show_test_chat(settings, client_card, show_messages, create_chat_history)
             else:
                 show_chat(settings, chat_id, client_card)
 
@@ -656,14 +602,7 @@ def chat_title(chat: dict) -> str:
 
 def show_status(settings: Settings) -> None:
     data = admin_request(settings, "GET", "status")
-    if not data["worker_enabled"]:
-        reason = data.get("worker_disabled_reason")
-        if reason == "staging":
-            st.info("Автоматическая обработка клиентских обращений отключена в режиме staging.")
-        elif reason == "missing_openrouter_key":
-            st.warning("Ключ OpenRouter не задан; обработчик консультаций выключен.")
-        else:
-            st.warning("Автоматическая обработка клиентских обращений отключена.")
+    st.info("Автоответы отключены. ИИ доступен в административном тестовом чате.")
     st.subheader("Последняя ошибка")
     if data["last_error"]:
         st.table([data["last_error"]])
@@ -683,117 +622,23 @@ def show_settings(settings: Settings) -> None:
         return
     with st.form("settings"):
         model = st.text_input(
-            "Основная модель Legacy (OpenRouter)",
+            "Модель ИИ (OpenRouter)",
             value=data["model"],
             max_chars=settings.model_max_chars,
             key="settings_model",
         )
-        st.caption(
-            "Основная модель используется в production и Sales. "
-            "Decision, Support и Sales работают в тестовом чате."
-        )
-        decision_model = st.text_input(
-            "Decision Model (OpenRouter Decisions API)",
-            value=data.get("decision_api_model", "typesafe/jev-1.13"),
-            max_chars=settings.model_max_chars,
-            key="settings_decision_api_model",
-            help="Отдельная модель Decisions API, по умолчанию typesafe/jev-1.13.",
-        )
-        support_model = st.text_input(
-            "Support Model",
-            value=data.get("support_model", ""),
-            max_chars=settings.model_max_chars,
-            key="settings_support_model",
-            help="Пустое значение использует основную модель Legacy.",
-        )
-        decision_confidence = st.number_input(
-            "Минимальный confidence Decision",
-            min_value=0.0,
-            max_value=1.0,
-            value=float(data.get("decision_min_confidence", 0.80)),
-            step=0.05,
-            key="settings_decision_min_confidence",
-            help="Предварительный порог; требует проверки на размеченных диалогах.",
-        )
-        decision_prompt = st.text_area(
-            "Decision Policy",
-            value=data.get("decision_policy", DEFAULT_DECISION_POLICY),
-            max_chars=DECISION_PROMPT_MAX_CHARS,
-            height=260,
-            key="settings_decision_policy",
-            help="Инструкция только для определения primary_intent.",
-        )
-        clarification_prompt = st.text_area(
-            "Decision Clarification Policy",
-            value=data.get("decision_clarification_policy", DEFAULT_DECISION_CLARIFICATION_POLICY),
-            max_chars=DECISION_PROMPT_MAX_CHARS,
-            height=200,
-            key="settings_decision_clarification_policy",
-            help="Инструкция только для needs_clarification: нужно ли уточнить маршрут.",
-        )
-        multiple_intents_prompt = st.text_area(
-            "Decision Multiple Intents Policy",
-            value=data.get(
-                "decision_multiple_intents_policy", DEFAULT_DECISION_MULTIPLE_INTENTS_POLICY
-            ),
-            max_chars=DECISION_PROMPT_MAX_CHARS,
-            height=200,
-            key="settings_decision_multiple_intents_policy",
-            help="Инструкция только для multiple_intents: есть ли независимые задачи.",
-        )
-        planner_prompt = st.text_area(
-            "Knowledge Query Planner Prompt",
-            value=data.get(
-                "knowledge_query_planner_prompt", DEFAULT_KNOWLEDGE_QUERY_PLANNER_PROMPT
-            ),
-            max_chars=QUERY_PLANNER_PROMPT_MAX_CHARS,
-            height=200,
-            key="settings_knowledge_query_planner_prompt",
-        )
-        support_prompt = st.text_area(
-            "Инструкция Support Specialist",
-            value=data.get("support_system_prompt", DEFAULT_SUPPORT_SYSTEM_PROMPT),
-            max_chars=SUPPORT_PROMPT_MAX_CHARS,
-            height=260,
-            key="settings_support_system_prompt",
-        )
-        sales_prompt = st.text_area(
-            "Инструкция Sales Specialist",
-            value=data.get("sales_system_prompt", DEFAULT_SALES_SYSTEM_PROMPT),
-            max_chars=SALES_PROMPT_MAX_CHARS,
-            height=260,
-            key="settings_sales_system_prompt",
-        )
+        st.caption("Тестовый чат V2 использует модель OpenAI с поддержкой инструментов.")
         if st.form_submit_button("Сохранить настройки"):
-            admin_request(
-                settings,
-                "PUT",
-                "settings",
-                {
-                    "model": model,
-                    "decision_api_model": decision_model,
-                    "support_model": support_model,
-                    "decision_min_confidence": decision_confidence,
-                    "decision_policy": decision_prompt,
-                    "decision_clarification_policy": clarification_prompt,
-                    "decision_multiple_intents_policy": multiple_intents_prompt,
-                    "knowledge_query_planner_prompt": planner_prompt,
-                    "support_system_prompt": support_prompt,
-                    "sales_system_prompt": sales_prompt,
-                },
-            )
+            admin_request(settings, "PUT", "settings", {"model": model})
             st.success("Настройки сохранены.")
     show_connector_settings(settings)
-    if st.button("Обновить базу знаний"):
-        result = admin_request(settings, "POST", "knowledge/reload")
-        st.success(f"База знаний обновлена: документов — {result['documents']}.")
 
 
 def show_connector_settings(settings: Settings) -> None:
     data = admin_request(settings, "GET", "connectors")
     st.subheader("Коннекторы")
     st.caption(
-        "Отключение запрещает внешние операции. Входящие события и поздние подтверждения сохраняются; очередь ждёт включения."
+        "Отключение запрещает внешние операции. Входящие события и поздние подтверждения сохраняются; автоконсультации отключены."
     )
     for connector in data["items"]:
         prefix = f"connector_{connector['id']}_{connector['revision']}"

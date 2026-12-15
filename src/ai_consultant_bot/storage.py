@@ -7,7 +7,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.connectors.base import ChatKey as ChatKey
@@ -166,23 +166,9 @@ def get_setting(connection: sqlite3.Connection, key: str) -> str:
 
 
 def set_setting(connection: sqlite3.Connection, key: str, value: str) -> None:
-    if key not in {
-        "model",
-        "decision_model",
-        "decision_api_model",
-        "decision_min_confidence",
-        "decision_policy",
-        "decision_clarification_policy",
-        "decision_multiple_intents_policy",
-        "knowledge_query_planner_prompt",
-        "support_model",
-        "decision_max_tokens",
-        "decision_system_prompt",
-        "support_system_prompt",
-        "sales_system_prompt",
-    }:
+    if key != "model":
         raise ValueError("Unsupported persistent setting")
-    if not value.strip() and key not in {"decision_model", "support_model"}:
+    if not value.strip():
         raise ValueError("Invalid persistent setting value")
     connection.execute(
         "INSERT INTO settings(key, value) VALUES (?, ?) "
@@ -362,12 +348,7 @@ def store_event(
         )
         if not own_receipt:
             invalidate_conversation(connection, chat_id)
-        paused = connection.execute("SELECT paused FROM chats WHERE id = ?", (chat_id,)).fetchone()[
-            0
-        ]
-        if event.direction == "incoming" and event.text.strip() and not paused:
-            connection.execute("INSERT INTO jobs(message_id) VALUES (?)", (message_id,))
-        elif event.direction == "outgoing" and not own_receipt:
+        if event.direction == "outgoing" and not own_receipt:
             for member_id in conversation_chat_ids(connection, chat_id):
                 connection.execute("UPDATE chats SET paused = 1 WHERE id = ?", (member_id,))
     return True
@@ -443,38 +424,6 @@ def save_outgoing_receipt(
     reconcile_outgoing_attempt(connection, event.custom_id)
 
 
-def claim_next_job(
-    connection: sqlite3.Connection, connector_ids: list[str] | None = None
-) -> sqlite3.Row | None:
-    """Caller holds BEGIN IMMEDIATE; one active job per conversation, FIFO."""
-    if connector_ids == []:
-        return None
-    connector_filter = (
-        ""
-        if connector_ids is None
-        else "AND c.connector_id IN (" + ",".join("?" for _ in connector_ids) + ") "
-    )
-    row = connection.execute(
-        "SELECT j.id, j.message_id, j.generation, m.chat_id FROM jobs j "
-        "JOIN messages m ON m.id = j.message_id JOIN chats c ON c.id = m.chat_id "
-        "WHERE j.status = 'pending' AND c.paused = 0 "
-        + connector_filter
-        + "AND NOT EXISTS (SELECT 1 FROM jobs active JOIN messages am "
-        "ON am.id = active.message_id JOIN chats ac ON ac.id = am.chat_id "
-        "WHERE ac.account_id = c.account_id AND ac.lead_id = c.lead_id "
-        "AND ac.integration_id = c.integration_id AND ac.connector_id = c.connector_id "
-        "AND (active.status = 'processing' OR (active.status = 'unknown' AND c.paused = 0))) "
-        "AND NOT EXISTS (SELECT 1 FROM outgoing_attempts o JOIN chats oc ON oc.id = o.chat_id "
-        "WHERE oc.account_id = c.account_id AND oc.lead_id = c.lead_id "
-        "AND oc.integration_id = c.integration_id AND oc.connector_id = c.connector_id AND o.status = 'unknown' AND c.paused = 0) "
-        "ORDER BY j.id LIMIT 1",
-        connector_ids or (),
-    ).fetchone()
-    if row is not None:
-        connection.execute("UPDATE jobs SET status = 'processing' WHERE id = ?", (row["id"],))
-    return row
-
-
 def record_api_call(
     connection: sqlite3.Connection,
     operation: str,
@@ -509,155 +458,6 @@ def get_conversation_lead(connection: sqlite3.Connection, chat_id: int) -> Lead:
             name: next((row[name] for row in rows if row[name] is not None), None)
             for name in asdict(Lead())
         }
-    )
-
-
-def consultation_is_current(connection: sqlite3.Connection, job_id: int, generation: int) -> bool:
-    return (
-        connection.execute(
-            "SELECT 1 FROM jobs j JOIN messages m ON m.id = j.message_id "
-            "JOIN chats c ON c.id = m.chat_id WHERE j.id = ? AND j.status = 'processing' "
-            "AND j.generation = ? "
-            "AND NOT EXISTS (SELECT 1 FROM messages newer JOIN chats nc ON nc.id = newer.chat_id "
-            "WHERE nc.account_id = c.account_id AND nc.lead_id = c.lead_id "
-            "AND nc.integration_id = c.integration_id AND nc.connector_id = c.connector_id "
-            "AND newer.imported = 0 AND newer.id > m.id "
-            "AND (newer.direction = 'incoming' OR NOT EXISTS ("
-            "SELECT 1 FROM outgoing_receipts r JOIN outgoing_attempts a "
-            "ON a.request_id = r.custom_id WHERE r.message_id = newer.id "
-            "AND a.chat_id = newer.chat_id AND a.text = newer.text)))",
-            (job_id, generation),
-        ).fetchone()
-        is not None
-    )
-
-
-def load_consultation_context(
-    connection: sqlite3.Connection,
-    job: sqlite3.Row,
-    settings: Settings,
-) -> dict[str, Any]:
-    chat = connection.execute("SELECT * FROM chats WHERE id = ?", (job["chat_id"],)).fetchone()
-    member_ids = conversation_chat_ids(connection, job["chat_id"])
-    placeholders = ",".join("?" for _ in member_ids)
-    rows = connection.execute(
-        "SELECT direction, text FROM ("
-        "SELECT direction, text, occurred_at, id AS sequence FROM messages "
-        f"WHERE chat_id IN ({placeholders}) "
-        "UNION ALL SELECT 'outgoing', a.text, a.created_at, 0 FROM outgoing_attempts a "
-        f"WHERE a.chat_id IN ({placeholders}) AND a.status = 'sent' AND NOT EXISTS ("
-        "SELECT 1 FROM outgoing_receipts r JOIN messages m ON m.id = r.message_id "
-        "WHERE r.custom_id = a.request_id AND m.chat_id = a.chat_id AND m.text = a.text)) "
-        "ORDER BY (sequence = ?) DESC, julianday(occurred_at) DESC, sequence DESC LIMIT ?",
-        (*member_ids, *member_ids, job["message_id"], settings.history_context_messages),
-    ).fetchall()
-    remaining = settings.history_context_chars
-    history = []
-    for row in rows:
-        if remaining <= 0:
-            break
-        text = row["text"][-remaining:]
-        history.append({"direction": row["direction"], "text": text})
-        remaining -= len(text)
-    post = connection.execute(
-        "SELECT post_url, post_description, post_owner FROM message_context WHERE message_id = ?",
-        (job["message_id"],),
-    ).fetchone()
-    return {
-        "history": list(reversed(history)),
-        "lead": get_conversation_lead(connection, job["chat_id"]),
-        "source_type": chat["source_type"],
-        "post": {key: (post[key] or "")[: settings.post_context_chars] for key in post.keys()}
-        if post
-        else {},
-        "model": get_setting(connection, "model"),
-        # Same grouping as the admin list and conversation_chat_ids(), no customer IDs.
-        "conversation_id": f"conversation:{member_ids[0]}",
-        "dialogue_state": {
-            "payment_options_mentioned": payment_options_mentioned(connection, job["chat_id"])
-        },
-    }
-
-
-def payment_options_mentioned(connection: sqlite3.Connection, chat_id: int) -> bool:
-    """Inspect durable outgoing text, independently of the bounded model history.
-
-    Uncertain sends count conservatively; drafts and failed/blocked sends do not.
-    This detects payment terminology, not the semantic intent of every paraphrase.
-    """
-    member_ids = conversation_chat_ids(connection, chat_id)
-    placeholders = ",".join("?" for _ in member_ids)
-    rows = connection.execute(
-        f"SELECT text FROM messages WHERE chat_id IN ({placeholders}) AND direction = 'outgoing' "
-        f"UNION ALL SELECT text FROM outgoing_attempts WHERE chat_id IN ({placeholders}) "
-        "AND status IN ('sent', 'unknown')",
-        (*member_ids, *member_ids),
-    )
-    try:
-        return any(
-            any(term in row["text"].casefold() for term in ("рассроч", "кредит", "частями"))
-            for row in rows
-        )
-    finally:
-        rows.close()
-
-
-def save_consultation(
-    connection: sqlite3.Connection,
-    job: sqlite3.Row,
-    lead: Lead,
-    *,
-    cleared_fields: tuple[str, ...] = (),
-) -> bool | None:
-    """Return paused state, or None for stale work. Caller holds BEGIN IMMEDIATE."""
-    if not consultation_is_current(connection, job["id"], job["generation"]):
-        finish_consultation_job(connection, job["id"], "done", job["generation"])
-        return None
-    save_lead(connection, job["chat_id"], lead, cleared_fields=cleared_fields)
-    member_ids = conversation_chat_ids(connection, job["chat_id"])
-    placeholders = ",".join("?" for _ in member_ids)
-    paused = bool(
-        connection.execute(
-            f"SELECT MAX(paused) FROM chats WHERE id IN ({placeholders})", member_ids
-        ).fetchone()[0]
-    )
-    return paused
-
-
-def finish_consultation_job(
-    connection: sqlite3.Connection, job_id: int, status: str, generation: int
-) -> None:
-    connection.execute(
-        "UPDATE jobs SET status = ? WHERE id = ? AND generation = ? AND status = 'processing'",
-        (status, job_id, generation),
-    )
-
-
-def recover_interrupted_jobs(connection: sqlite3.Connection) -> int:
-    """Single-backend startup: retry generation only if no send was reserved."""
-    rows = connection.execute(
-        "SELECT j.id, j.generation, a.status FROM jobs j LEFT JOIN outgoing_attempts a "
-        "ON a.request_id = 'consultation:' || j.id AND j.generation = 0 "
-        "WHERE j.status = 'processing'",
-    ).fetchall()
-    for row in rows:
-        status = row["status"]
-        job_status = "pending" if status is None else "unknown" if status == "unknown" else "done"
-        finish_consultation_job(connection, row["id"], job_status, row["generation"])
-    return len(rows)
-
-
-def interrupt_consultation(
-    connection: sqlite3.Connection, job_id: int, generation: int, *, cancelled: bool = False
-) -> None:
-    attempt = connection.execute(
-        "SELECT status FROM outgoing_attempts WHERE request_id = ?",
-        (f"consultation:{job_id}",),
-    ).fetchone()
-    # Graceful shutdown is equivalent to restart recovery when no send was reserved.
-    status = attempt["status"] if attempt else "pending" if cancelled else "failed"
-    finish_consultation_job(
-        connection, job_id, "done" if status in {"sent", "blocked"} else status, generation
     )
 
 

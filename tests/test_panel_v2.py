@@ -20,7 +20,7 @@ def trace(status="success"):
     }
 
 
-def test_panel_v2_routes_histories_drafts_and_reset_are_independent(backend, monkeypatch):
+def test_single_v2_chat_history_draft_and_reset(backend, monkeypatch):
     requests = []
 
     def reply(settings, method, path, payload):
@@ -33,47 +33,33 @@ def test_panel_v2_routes_histories_drafts_and_reset_are_independent(backend, mon
             {"direction": "incoming", "text": payload["text"]},
             {"direction": "outgoing", "text": "Ответ"},
         ]
-        return {
-            "reply": "Ответ",
-            "state": state,
-            "model": "openai/synthetic",
-            "trace": trace() if "v2" in path else None,
-        }
+        return {"reply": "Ответ", "state": state, "model": "openai/synthetic", "trace": trace()}
 
     monkeypatch.setattr("ai_consultant_bot.model_sandbox_panel.admin_request", reply)
     app = panel()
     app.button(key="test_chat_tab").click().run()
-    assert app.radio(key="test_chat_engine").value == "Текущий"
-    app.text_area[0].set_value("Текущий вопрос")
-    button(app, "Отправить сообщение").click().run()
-    current = deepcopy(app.session_state["test_chat_state"])
-    # AppTest omits unsubmitted form values, so seed the stored editor value.
-    app.session_state[app.text_area[0].key] = "Черновик текущего"
-    app.run()
-    app.radio(key="test_chat_engine").set_value("V2").run()
-    assert not app.exception and not app.chat_message and app.text_area[0].value == ""
+    assert all(radio.key != "test_chat_engine" for radio in app.radio)
+    assert [b.label for b in app.button].count("Тестовый чат") == 1
     app.text_area[0].set_value("Вопрос V2")
     button(app, "Отправить сообщение").click().run()
     assert not app.exception and len(app.chat_message) == 2
-    assert requests[0][0] == "test-chat/reply" and requests[1][0] == "test-chat/v2/reply"
-    assert requests[1][1]["state"]["engine"] == "v2"
+    assert requests[0][0] == "test-chat/reply"
+    assert requests[0][1]["state"]["engine"] == "v2"
     assert len(app.table) == 1
     assert any("online-communication" in item.value for item in app.text)
-    assert app.session_state["test_chat_state"] == current
-    previous = deepcopy(app.session_state["test_chat_v2_state"])
-    app.session_state[app.text_area[0].key] = "Черновик V2"
+    previous = deepcopy(app.session_state["test_chat_state"])
+    app.text_area[0].set_value("Продолжение")
+    button(app, "Отправить сообщение").click().run()
+    assert requests[1][1]["state"] == previous
+    app.session_state[app.text_area[0].key] = "Черновик"
     app.run()
-    app.radio(key="test_chat_engine").set_value("Текущий").run()
-    assert app.text_area[0].value == "Черновик текущего" and len(app.chat_message) == 2
-    app.radio(key="test_chat_engine").set_value("V2").run()
-    assert app.text_area[0].value == "Черновик V2"
-    app.button(key="test_chat_v2_reset").click().run()
+    app.button(key="test_chat_reset").click().run()
     app.run()
     assert not app.chat_message and app.text_area[0].value == "" and len(requests) == 2
-    after = app.session_state["test_chat_v2_state"]
+    after = app.session_state["test_chat_state"]
     assert after["session_generation"] == previous["session_generation"] + 1
     assert after["session_id"] != previous["session_id"]
-    assert app.session_state["test_chat_state"] == current
+    assert after["history"] == [] and after["conversation_id"] == previous["conversation_id"]
 
 
 def test_panel_v2_error_keeps_draft_history_and_displays_usage(backend, monkeypatch):
@@ -83,21 +69,60 @@ def test_panel_v2_error_keeps_draft_history_and_displays_usage(backend, monkeypa
     monkeypatch.setattr("ai_consultant_bot.model_sandbox_panel.admin_request", fail)
     app = panel()
     app.button(key="test_chat_tab").click().run()
-    app.radio(key="test_chat_engine").set_value("V2").run()
-    before = deepcopy(app.session_state["test_chat_v2_state"])
+    before = deepcopy(app.session_state["test_chat_state"])
     app.text_area[0].set_value("Сохранить")
     button(app, "Отправить сообщение").click().run()
     assert not app.exception and app.error[0].value == "Синтетическая ошибка"
     assert app.text_area[0].value == "Сохранить" and len(app.table) == 1
-    assert app.session_state["test_chat_v2_state"] == before
+    assert app.session_state["test_chat_state"] == before
     assert not app.chat_message
 
 
-@pytest.mark.parametrize("stale", ["engine", "session", "generation", "reset", "mode"])
+@pytest.mark.parametrize("with_skill", [False, True])
+@pytest.mark.parametrize("failed", [False, True])
+def test_panel_v2_shows_document_id_status_and_round_costs(
+    backend, monkeypatch, with_skill, failed
+):
+    def reply(settings, method, path, payload):
+        diagnostics = trace("failed" if failed else "success")
+        diagnostics["tools"] = (diagnostics["tools"] if with_skill else []) + [
+            {"name": "read_knowledge", "document_id": "delivery-by", "status": "read"}
+        ]
+        diagnostics.update(
+            usage_trace(
+                [
+                    ("v2_round_1", ModelUsage(cost_usd=0.01)),
+                    ("v2_round_2", ModelUsage(cost_usd=0.02)),
+                ]
+            )
+        )
+        if failed:
+            raise PanelError("Синтетическая ошибка", usage_trace=diagnostics)
+        state = deepcopy(payload["state"])
+        state["history"] = [
+            {"direction": "incoming", "text": payload["text"]},
+            {"direction": "outgoing", "text": "Ответ"},
+        ]
+        return {"reply": "Ответ", "state": state, "model": "openai/synthetic", "trace": diagnostics}
+
+    monkeypatch.setattr("ai_consultant_bot.model_sandbox_panel.admin_request", reply)
+    app = panel()
+    app.button(key="test_chat_tab").click().run()
+    app.text_area[0].set_value("Доставка в Минск?")
+    button(app, "Отправить сообщение").click().run()
+    assert not app.exception
+    texts = [item.value for item in app.text]
+    assert "Документ: delivery-by · read" in texts
+    assert ("Навык: online-communication · loaded" in texts) is with_skill
+    assert ("Навык не загружался." in texts) is not with_skill
+    assert len(app.table) == 1 and len(app.table[0].value) == 2
+    assert "Общая стоимость: $0.03 USD" in texts
+
+
+@pytest.mark.parametrize("stale", ["engine", "session", "conversation", "generation", "reset"])
 def test_panel_v2_discards_stale_results(backend, monkeypatch, stale):
     app = panel()
     app.button(key="test_chat_tab").click().run()
-    app.radio(key="test_chat_engine").set_value("V2").run()
 
     def reply(settings, method, path, payload):
         state = deepcopy(payload["state"])
@@ -105,18 +130,14 @@ def test_panel_v2_discards_stale_results(backend, monkeypatch, stale):
             state["engine"] = "current"
         elif stale == "session":
             state["session_id"] = "f" * 32
+        elif stale == "conversation":
+            state["conversation_id"] = "f" * 32
         elif stale == "generation":
             state["session_generation"] += 1
         elif stale == "reset":
             from ai_consultant_bot.model_sandbox_panel import reset_test_chat
 
-            reset_test_chat("v2")
-        else:
-            # Simulate another rerun changing the selected mode during the request.
-            from streamlit.runtime.scriptrunner import get_script_run_ctx
-
-            ctx = get_script_run_ctx()
-            ctx.session_state._state._new_session_state["test_chat_engine"] = "Текущий"
+            reset_test_chat()
         return {
             "reply": "Поздний ответ",
             "state": state,
@@ -128,4 +149,21 @@ def test_panel_v2_discards_stale_results(backend, monkeypatch, stale):
     app.text_area[0].set_value("Вопрос")
     button(app, "Отправить сообщение").click().run()
     assert not app.exception
-    assert app.session_state["test_chat_v2_messages"] == []
+    assert app.session_state["test_chat_messages"] == []
+
+
+def test_reset_discards_late_error_and_its_cost_display(backend, monkeypatch):
+    def fail(*args):
+        from ai_consultant_bot.model_sandbox_panel import reset_test_chat
+
+        reset_test_chat()
+        raise PanelError("Поздняя ошибка", usage_trace=trace("failed"))
+
+    monkeypatch.setattr("ai_consultant_bot.model_sandbox_panel.admin_request", fail)
+    app = panel()
+    app.button(key="test_chat_tab").click().run()
+    app.text_area[0].set_value("Вопрос")
+    button(app, "Отправить сообщение").click().run()
+    assert not app.exception and not app.error and not app.table
+    assert app.session_state["test_chat_state"]["history"] == []
+    assert app.session_state["test_chat_messages"] == []

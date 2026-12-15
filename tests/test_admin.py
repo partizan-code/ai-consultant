@@ -9,19 +9,15 @@ from pathlib import Path
 import httpx
 import pytest
 
-from ai_consultant_bot.admin import chat_detail, list_chats, service_status, set_pause
+from ai_consultant_bot.admin import chat_detail, list_chats, set_pause
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.connectors.umnico import ingest_event
-from ai_consultant_bot.knowledge import KnowledgeBase
-from ai_consultant_bot.openrouter import OpenRouterClient
-from ai_consultant_bot.processing import generate_suggestion, process_next_job
 from ai_consultant_bot.storage import (
     Lead,
     initialize_database,
     open_database,
     save_lead,
 )
-from ai_consultant_bot.umnico import UmnicoClient
 from ai_consultant_bot.web import create_app
 
 HEADERS = {"Authorization": "Bearer synthetic-admin"}
@@ -43,27 +39,6 @@ def settings(tmp_path: Path) -> Settings:
     with open_database(settings.database_path, timeout=1) as connection:
         initialize_database(connection, settings)
     return settings
-
-
-@pytest.mark.parametrize("environment", ["local", "staging", "production"])
-@pytest.mark.parametrize("has_key", [False, True])
-def test_worker_status_reports_disable_reason(
-    settings: Settings, environment: str, has_key: bool
-) -> None:
-    settings = replace(
-        settings,
-        environment=environment,
-        public_base_url="https://example.org",
-        openrouter_api_key="synthetic-openrouter" if has_key else "",
-    )
-    status = service_status(settings)
-    assert status["worker_enabled"] == (environment != "staging" and has_key)
-    if environment == "staging":
-        assert status["worker_disabled_reason"] == "staging"
-    elif not has_key:
-        assert status["worker_disabled_reason"] == "missing_openrouter_key"
-    else:
-        assert status["worker_disabled_reason"] is None
 
 
 def event(message_id: str = "first", source: str = "message") -> dict:
@@ -104,79 +79,6 @@ def make_conversation(settings: Settings, source: str = "message") -> None:
         save_lead(connection, 1, Lead(name="Анна", phone="+375290000000"))
 
 
-@pytest.mark.parametrize("source", ["message", "comment"])
-def test_suggestion_api_generates_fresh_text_only_on_request(
-    settings: Settings, source: str
-) -> None:
-    settings = replace(settings, openrouter_api_key="synthetic-openrouter")
-    ingest_event(settings, event(source=source))
-    calls = []
-
-    def handler(request):
-        assert request.url.path.endswith("chat/completions")
-        calls.append(request)
-        return httpx.Response(
-            200,
-            json={
-                "choices": [
-                    {
-                        "finish_reason": "stop",
-                        "message": {
-                            "content": json.dumps({"reply": f"Ответ {len(calls)}", "lead": {}})
-                        },
-                    }
-                ]
-            },
-        )
-
-    async def run():
-        async with api(settings, handler) as client:
-            for _ in range(2):
-                detail = await client.get("/admin/chats/1", headers=HEADERS)
-                assert "suggestion" not in detail.json()
-            assert not calls
-            for index in range(1, 3):
-                response = await client.post("/admin/chats/1/suggestion", headers=HEADERS)
-                assert response.status_code == 200
-                assert response.json() == {"text": f"Ответ {index}"}
-            assert (
-                await client.post("/admin/chats/999/suggestion", headers=HEADERS)
-            ).status_code == 404
-            set_pause(settings, 1, False)
-            assert (
-                await client.post("/admin/chats/1/suggestion", headers=HEADERS)
-            ).status_code == 409
-        assert len(calls) == 2
-        assert not chat_detail(settings, 1)["attempts"]
-        with open_database(settings.database_path, timeout=1) as connection:
-            assert not connection.execute("SELECT 1 FROM jobs").fetchone()
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("failure", ["empty", "model", "staging"])
-def test_suggestion_api_errors_without_saving_or_sending(settings: Settings, failure: str) -> None:
-    settings = replace(settings, openrouter_api_key="synthetic-openrouter")
-    if failure == "empty":
-        payload = event()
-        payload["message"]["message"]["text"] = ""
-        ingest_event(settings, payload)
-    else:
-        ingest_event(settings, event())
-    if failure == "staging":
-        settings = replace(settings, environment="staging")
-
-    async def run():
-        async with api(settings, lambda request: httpx.Response(500)) as client:
-            response = await client.post("/admin/chats/1/suggestion", headers=HEADERS)
-            assert response.status_code == 409
-        with open_database(settings.database_path, timeout=1) as connection:
-            assert not connection.execute("SELECT 1 FROM leads").fetchone()
-            assert not connection.execute("SELECT 1 FROM outgoing_attempts").fetchone()
-
-    asyncio.run(run())
-
-
 @pytest.mark.parametrize(
     "method,path,body",
     [
@@ -186,7 +88,7 @@ def test_suggestion_api_errors_without_saving_or_sending(settings: Settings, fai
         ("GET", "chats/1", None),
         ("GET", "status", None),
         ("POST", "chats/1/pause", {"paused": True}),
-        ("POST", "chats/1/suggestion", None),
+        ("POST", "test-chat/reply", {}),
     ],
 )
 @pytest.mark.parametrize("token,code", [("synthetic-admin", 401), ("", 503)])
@@ -277,48 +179,6 @@ def test_invalid_settings_are_atomic(settings: Settings, body: object) -> None:
     asyncio.run(run())
 
 
-def test_model_persists_and_next_generation_uses_it(settings: Settings) -> None:
-    async def run():
-        async with api(settings) as client:
-            result = await client.put(
-                "/admin/settings",
-                headers=HEADERS,
-                json={"model": " chosen/model "},
-            )
-            assert result.json() == {"model": "chosen/model"}
-        # Restart cannot reset the saved settings.
-        async with api(settings) as client:
-            assert (await client.get("/admin/settings", headers=HEADERS)).json()[
-                "model"
-            ] == "chosen/model"
-        ingest_event(settings, event())
-
-        def handler(request):
-            assert json.loads(request.content)["model"] == "chosen/model"
-            return httpx.Response(
-                200,
-                json={
-                    "choices": [
-                        {
-                            "finish_reason": "stop",
-                            "message": {"content": '{"reply":"Что нужно?","lead":{}}'},
-                        }
-                    ]
-                },
-            )
-
-        knowledge = KnowledgeBase(settings)
-        async with (
-            OpenRouterClient(
-                replace(settings, openrouter_api_key="synthetic"),
-                transport=httpx.MockTransport(handler),
-            ) as router,
-        ):
-            assert await generate_suggestion(settings, knowledge, router, 1) == "Что нужно?"
-
-    asyncio.run(run())
-
-
 @pytest.mark.parametrize("outcome", ["sent", "unknown", "failed"])
 def test_manual_replay_and_late_receipt(settings: Settings, outcome: str) -> None:
     make_conversation(settings)
@@ -359,76 +219,6 @@ def test_manual_replay_and_late_receipt(settings: Settings, outcome: str) -> Non
 
     asyncio.run(run())
     assert len(calls) == 1
-
-
-@pytest.mark.parametrize("action", ["pause_resume", "manual"])
-def test_pause_or_manual_answer_invalidates_generation(settings: Settings, action: str) -> None:
-    ingest_event(settings, event("setup"))
-    set_pause(settings, 1, False)
-    ingest_event(settings, event())
-    sent = []
-
-    async def run():
-        async with api(
-            settings,
-            lambda request: (
-                sent.append(request) or httpx.Response(200, json=[{"messageId": "sent"}])
-            ),
-        ) as client:
-
-            def handler(request):
-                if action == "pause_resume":
-                    set_pause(settings, 1, True)
-                    set_pause(settings, 1, False)
-                else:
-                    # The async handler below performs the manual send during generation.
-                    raise AssertionError
-                return httpx.Response(
-                    200,
-                    json={
-                        "choices": [
-                            {
-                                "finish_reason": "stop",
-                                "message": {"content": '{"reply":"Старый ответ","lead":{}}'},
-                            }
-                        ]
-                    },
-                )
-
-            async def generation(request):
-                if action == "manual":
-                    response = await client.post(
-                        "/admin/chats/1/send-text",
-                        headers=HEADERS,
-                        json={"request_id": "manual", "text": "Отвечает человек"},
-                    )
-                    assert response.json()["status"] == "sent"
-                    return httpx.Response(
-                        200,
-                        json={
-                            "choices": [
-                                {
-                                    "finish_reason": "stop",
-                                    "message": {"content": '{"reply":"Старый ответ","lead":{}}'},
-                                }
-                            ]
-                        },
-                    )
-                return handler(request)
-
-            async with (
-                OpenRouterClient(
-                    replace(settings, openrouter_api_key="synthetic"),
-                    transport=httpx.MockTransport(generation),
-                ) as router,
-                UmnicoClient(settings, transport=httpx.MockTransport(no_network)) as umnico,
-            ):
-                assert await process_next_job(settings, KnowledgeBase(settings), router, umnico)
-            data = chat_detail(settings, 1)
-            assert bool(data["chat"]["paused"]) == (action == "manual")
-
-    asyncio.run(run())
-    assert len(sent) == (1 if action == "manual" else 0)
 
 
 def test_pause_api_validates_and_activation_waits_for_incoming(settings: Settings) -> None:

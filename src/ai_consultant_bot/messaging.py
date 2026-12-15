@@ -13,7 +13,6 @@ from ai_consultant_bot.connectors.base import MessageEvent, MessagingConnector
 from ai_consultant_bot.connectors.registry import ConnectorRegistry
 from ai_consultant_bot.storage import (
     cancel_generation,
-    consultation_is_current,
     conversation_chat_ids,
     open_database,
     reconcile_outgoing_attempt,
@@ -177,22 +176,18 @@ async def send_text(
     chat_id: int,
     text: str,
     request_id: str,
-    job_id: int | None = None,
-    generation: int | None = None,
 ) -> dict[str, Any]:
     """Persist uncertainty BEFORE I/O; never retry a request ID.
 
     New IDs also cannot bypass an unresolved send in this chat, including after restart.
     'sent' means API acceptance, not confirmed delivery to the customer.
-    An internal job_id selects automatic sending and must still own current work.
     """
     if (
         not text.strip()
         or not request_id.strip()
         or request_id != request_id.strip()
         or len(request_id) > 128
-        or (job_id is None and request_id.startswith("consultation:"))
-        or (job_id is not None and (generation is None or request_id != f"consultation:{job_id}"))
+        or request_id.startswith("consultation:")
     ):
         raise ValueError("Text and request ID are required")
     # A replay must return durable state even if a route lookup would now fail.
@@ -213,13 +208,12 @@ async def send_text(
             member_ids,
         ).fetchone():
             raise APIError(client.connector_id, "unresolved_send")
-    if job_id is None:
-        with open_database(settings.database_path, timeout=settings.database_timeout) as connection:
-            with connection:
-                connection.execute("BEGIN IMMEDIATE")
-                for member_id in conversation_chat_ids(connection, chat_id):
-                    connection.execute("UPDATE chats SET paused = 1 WHERE id = ?", (member_id,))
-                    cancel_generation(connection, member_id)
+    with open_database(settings.database_path, timeout=settings.database_timeout) as connection:
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for member_id in conversation_chat_ids(connection, chat_id):
+                connection.execute("UPDATE chats SET paused = 1 WHERE id = ?", (member_id,))
+                cancel_generation(connection, member_id)
     route = get_chat_route(settings, chat_id)
     if route["connector_id"] != client.connector_id:
         raise APIError("connector", "route_mismatch")
@@ -251,38 +245,15 @@ async def send_text(
                 member_ids,
             ).fetchone():
                 raise APIError(client.connector_id, "unresolved_send")
-            if (
-                job_id is not None
-                and connection.execute(
-                    "SELECT 1 FROM jobs j JOIN messages m ON m.id = j.message_id "
-                    f"WHERE m.chat_id IN ({placeholders}) AND j.status IN ('processing', 'unknown') "
-                    "AND (? IS NULL OR j.id != ?)",
-                    (*member_ids, job_id, job_id),
-                ).fetchone()
-            ):
-                raise APIError(client.connector_id, "chat_processing")
-            if job_id is not None:
-                owner = connection.execute(
-                    "SELECT 1 FROM jobs j JOIN messages m ON m.id = j.message_id "
-                    "WHERE j.id = ? AND m.chat_id = ?",
-                    (job_id, chat_id),
-                ).fetchone()
-                if owner is None or not consultation_is_current(connection, job_id, generation):
-                    raise APIError(client.connector_id, "consultation_superseded")
-                if connection.execute(
-                    f"SELECT 1 FROM chats WHERE id IN ({placeholders}) AND paused = 1", member_ids
-                ).fetchone():
-                    raise APIError(client.connector_id, "consultation_superseded")
             latest = connection.execute(
                 f"SELECT MAX(id) FROM messages WHERE chat_id IN ({placeholders}) "
                 "AND direction = 'incoming' AND imported = 0",
                 member_ids,
             ).fetchone()[0]
-            # Invalidate any generation claimed during a manual route lookup too.
-            if job_id is None:
-                for member_id in member_ids:
-                    connection.execute("UPDATE chats SET paused = 1 WHERE id = ?", (member_id,))
-                    cancel_generation(connection, member_id)
+            # Preserve the existing manual intervention semantics for old queued work.
+            for member_id in member_ids:
+                connection.execute("UPDATE chats SET paused = 1 WHERE id = ?", (member_id,))
+                cancel_generation(connection, member_id)
             connection.execute(
                 "INSERT INTO outgoing_attempts(request_id, chat_id, message_id, text, status, error_code) "
                 "VALUES (?, ?, ?, ?, ?, ?)",

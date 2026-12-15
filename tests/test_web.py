@@ -253,91 +253,86 @@ def test_history_send_and_outgoing_webhook_through_admin_api(tmp_path: Path) -> 
         assert connection.execute("SELECT paused FROM chats").fetchone()[0] == 1
 
 
-def test_knowledge_limit_error_preserves_snapshot(tmp_path: Path) -> None:
-    settings = Settings(
-        umnico_enabled=False,
-        register_webhook=False,
-        database_path=tmp_path / "test.sqlite3",
-        knowledge_base_path=tmp_path / "knowledge",
-        knowledge_max_chars=10,
-        admin_token="synthetic-admin",
+def test_incoming_is_passive_and_existing_sqlite_data_survives_restart(tmp_path):
+    from ai_consultant_bot.admin import chat_detail, list_chats, set_pause
+    from ai_consultant_bot.connectors.base import ChatKey
+    from ai_consultant_bot.storage import (
+        Lead,
+        initialize_database,
+        save_chat,
+        save_lead,
+        save_message,
     )
-    settings.knowledge_base_path.mkdir()
-    (settings.knowledge_base_path / "valid.md").write_text("диван", encoding="utf-8")
-    app = create_app(settings, transport=httpx.MockTransport(lambda request: pytest.fail("HTTP")))
 
-    async def run() -> None:
-        async with app.router.lifespan_context(app):
-            snapshot = app.state.knowledge.documents
-            (settings.knowledge_base_path / "extra.md").write_text("x" * 6, encoding="utf-8")
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://testserver"
-            ) as client:
-                response = await client.post(
-                    "/admin/knowledge/reload",
-                    headers={"Authorization": "Bearer synthetic-admin"},
-                )
-            assert response.status_code == 409
-            assert response.json()["detail"]["error_code"] == "knowledge_limit_exceeded"
-            assert "10 символов" in response.json()["detail"]["message"]
-            assert app.state.knowledge.documents is snapshot
-
-    asyncio.run(run())
-
-
-def test_worker_lifecycle_and_authenticated_knowledge_reload(tmp_path: Path) -> None:
     settings = Settings(
-        umnico_enabled=False,
-        register_webhook=False,
-        database_path=tmp_path / "test.sqlite3",
-        knowledge_base_path=tmp_path / "knowledge",
-        openrouter_api_key="synthetic-key",
+        database_path=tmp_path / "prior.sqlite3",
+        openrouter_api_key="synthetic-model-key",
+        umnico_api_key="synthetic-connector-key",
         webhook_token="synthetic-hook",
+        register_webhook=False,
         admin_token="synthetic-admin",
-        processing_poll_interval=0.01,
     )
-    settings.knowledge_base_path.mkdir()
-    (settings.knowledge_base_path / "sofa.md").write_text("Диван: велюр.", encoding="utf-8")
-    completed = asyncio.Event()
+    with open_database(settings.database_path, timeout=1) as db, db:
+        initialize_database(db, settings)
+        chat_id = save_chat(db, ChatKey("123", "old-lead", "88", "message", "old", "umnico"))
+        save_lead(db, chat_id, Lead(name="Сохранённое имя", city="Минск"))
+        for index, status in enumerate(("pending", "processing", "done", "failed", "unknown")):
+            save_message(
+                db,
+                chat_id=chat_id,
+                external_id=f"prior-{index}",
+                direction="incoming",
+                text=f"История {index}",
+                occurred_at="2026-11-20T10:00:00Z",
+            )
+            db.execute(
+                "INSERT INTO jobs(message_id, generation, status) VALUES (?, ?, ?)",
+                (index + 1, index, status),
+            )
+        # Obsolete settings remain as user data but are no longer active configuration.
+        db.execute("INSERT INTO settings VALUES ('decision_api_model', 'retired-model')")
+        old_jobs = [dict(row) for row in db.execute("SELECT * FROM jobs")]
+    requests = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path.endswith("chat/completions")
-        completed.set()
-        return httpx.Response(
-            200,
-            json={
-                "choices": [
-                    {
-                        "finish_reason": "stop",
-                        "message": {"content": '{"reply":"Обивка велюр.","lead":{}}'},
+    def forbidden(request):
+        requests.append(request)
+        raise AssertionError("Passive events and startup must not call any external API")
+
+    app = create_app(settings, transport=httpx.MockTransport(forbidden))
+
+    async def run():
+        for iteration in range(2):
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app), base_url="http://test"
+                ) as client:
+                    url = "/webhooks/umnico/synthetic-hook"
+                    result = await client.post(url, json=incoming())
+                    assert result.json() == {"status": "saved" if iteration == 0 else "duplicate"}
+                    set_pause(settings, 2, False)
+                    next_event = incoming()
+                    next_event["message"]["messageId"] = "active-incoming"
+                    assert (await client.post(url, json=next_event)).json() == {
+                        "status": "saved" if iteration == 0 else "duplicate"
                     }
-                ]
-            },
-        )
-
-    app = create_app(settings, transport=httpx.MockTransport(handler))
-
-    async def run() -> None:
-        async with app.router.lifespan_context(app):
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app),
-                base_url="http://testserver",
-            ) as client:
-                url = "/admin/knowledge/reload"
-                assert (await client.post(url)).status_code == 401
-                headers = {"Authorization": "Bearer synthetic-admin"}
-                assert (await client.post(url, headers=headers)).json() == {"documents": 1}
-                (settings.knowledge_base_path / "invalid.txt").write_bytes(b"\xff")
-                assert (await client.post(url, headers=headers)).status_code == 409
-                assert len(app.state.knowledge.documents) == 1
-                await client.post("/webhooks/umnico/synthetic-hook", json=incoming())
-                await client.post("/admin/chats/1/suggestion", headers=headers)
-                await asyncio.wait_for(completed.wait(), timeout=2)
-                with open_database(settings.database_path, timeout=1) as connection:
-                    assert connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
-        assert (
-            app.state.openrouter._http.is_closed
-            and app.state.connectors.get("umnico").client._http.is_closed
-        )
+                    assert (await client.post(url, json=next_event)).json() == {
+                        "status": "duplicate"
+                    }
+                with open_database(settings.database_path, timeout=1) as db:
+                    assert [dict(row) for row in db.execute("SELECT * FROM jobs")] == old_jobs
+                    assert db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 7
+                    assert db.execute("SELECT COUNT(*) FROM outgoing_attempts").fetchone()[0] == 0
+                    assert (
+                        db.execute(
+                            "SELECT value FROM settings WHERE key='decision_api_model'"
+                        ).fetchone()[0]
+                        == "retired-model"
+                    )
+                assert list_chats(settings)["total"] == 2
+                detail = chat_detail(settings, chat_id)
+                assert detail["message_total"] == 5
+                assert detail["lead"]["name"] == "Сохранённое имя"
+                assert detail["lead"]["city"] == "Минск"
+        assert requests == []
 
     asyncio.run(run())

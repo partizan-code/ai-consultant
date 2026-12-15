@@ -15,8 +15,8 @@ class ModelUsage:
     generation_id: str | None = None
 
 
-def extract_model_usage(raw: object, *, decisions: bool = False) -> ModelUsage:
-    """Keep valid accounting even if the completion/decision itself is rejected."""
+def extract_model_usage(raw: object) -> ModelUsage:
+    """Keep valid accounting even if the completion itself is rejected."""
     data = raw if isinstance(raw, dict) else {}
     usage = data.get("usage")
     usage = usage if isinstance(usage, dict) else {}
@@ -42,8 +42,8 @@ def extract_model_usage(raw: object, *, decisions: bool = False) -> ModelUsage:
     return ModelUsage(
         model=text("model"),
         provider=text("provider"),
-        input_tokens=tokens("input_tokens" if decisions else "prompt_tokens"),
-        output_tokens=tokens("output_tokens" if decisions else "completion_tokens"),
+        input_tokens=tokens("prompt_tokens"),
+        output_tokens=tokens("completion_tokens"),
         cost_usd=cost_usd,
         generation_id=text("id"),
     )

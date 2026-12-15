@@ -15,16 +15,11 @@ from ai_consultant_bot.config import Settings
 from ai_consultant_bot.connectors.registry import ConnectorDefinition, ConnectorRegistry
 from ai_consultant_bot.connectors.umnico.definition import definition
 from ai_consultant_bot.connectors.umnico.events import parse_event
-from ai_consultant_bot.knowledge import KnowledgeBase
 from ai_consultant_bot.messaging import import_history, ingest_event, send_text
-from ai_consultant_bot.openrouter import OpenRouterClient
-from ai_consultant_bot.processing import process_next_job
 from ai_consultant_bot.storage import (
-    claim_next_job,
     conversation_chat_ids,
     initialize_database,
     open_database,
-    save_chat,
 )
 from ai_consultant_bot.web import create_app
 
@@ -179,72 +174,6 @@ def test_disable_drains_send_without_stopping_other_connector_or_retrying(
     assert len(calls) == 1
 
 
-def test_disable_during_generation_retains_job_until_reenabled(settings: Settings) -> None:
-    event = parse_event(incoming())
-    with open_database(settings.database_path, timeout=1) as db, db:
-        save_chat(db, event.chat)
-    set_pause(settings, 1, False)
-    ingest_event(settings, event)
-    calls = []
-
-    async def run():
-        registry = None
-        disable_during_generation = True
-
-        async def handler(request):
-            calls.append(request.url.path)
-            if request.url.path.endswith("chat/completions"):
-                if disable_during_generation:
-                    await update(registry, enabled=False)
-                return httpx.Response(
-                    200,
-                    json={
-                        "choices": [
-                            {
-                                "finish_reason": "stop",
-                                "message": {
-                                    "content": '{"reply":"Какие размеры дивана вам нужны?","lead":{}}'
-                                },
-                            }
-                        ]
-                    },
-                )
-            return httpx.Response(200, json=[{"messageId": "sent"}])
-
-        transport = httpx.MockTransport(handler)
-        registry = ConnectorRegistry(settings, [definition(settings, transport=transport)])
-        with open_database(settings.database_path, timeout=1) as db, db:
-            assert claim_next_job(db, registry.enabled_ids) is None
-        await update(registry, enabled=True)
-        async with OpenRouterClient(
-            replace(settings, openrouter_api_key="synthetic"), transport=transport
-        ) as model:
-            assert await process_next_job(
-                settings,
-                KnowledgeBase(settings),
-                model,
-                registry.client("umnico"),
-                registry=registry,
-            )
-            assert query(settings, "SELECT status FROM jobs")[0]["status"] == "pending"
-            assert query(settings, "SELECT * FROM outgoing_attempts") == []
-            disable_during_generation = False
-            await update(registry, enabled=True)
-            assert await process_next_job(
-                settings,
-                KnowledgeBase(settings),
-                model,
-                registry.client("umnico"),
-                registry=registry,
-            )
-        assert query(settings, "SELECT status FROM jobs")[0]["status"] == "done"
-        assert query(settings, "SELECT status FROM outgoing_attempts")[0]["status"] == "sent"
-        await registry.aclose()
-
-    asyncio.run(run())
-    assert sum(path.endswith("/messages") for path in calls) == 1
-
-
 def test_equal_external_ids_in_different_connections_do_not_merge_or_confirm(
     settings: Settings,
 ) -> None:
@@ -288,7 +217,7 @@ def test_disabled_webhook_retains_queue_and_late_receipt_without_external_io(
                 ).json() == {"status": "saved"}
                 set_pause(settings, 1, False)
                 await client.post("/webhooks/umnico/private-hook", json=incoming("second"))
-                assert query(settings, "SELECT status FROM jobs")[0]["status"] == "pending"
+                assert query(settings, "SELECT status FROM jobs") == []
                 response = await client.post(
                     "/admin/chats/1/send-text",
                     headers=headers,
@@ -416,62 +345,5 @@ def test_registration_failure_is_local_to_connector(settings):
         assert registry.describe("umnico")["error_code"] == "http_error"
         assert "private-provider-body" not in json.dumps(registry.describe("umnico"))
         await registry.aclose()
-
-    asyncio.run(run())
-
-
-def test_disable_then_backend_shutdown_preserves_unsent_generation_for_restart(settings):
-    settings = replace(
-        settings,
-        umnico_enabled=True,
-        openrouter_api_key="synthetic-model",
-        processing_poll_interval=0.01,
-    )
-    event = parse_event(incoming())
-    with open_database(settings.database_path, timeout=1) as db, db:
-        save_chat(db, event.chat)
-    set_pause(settings, 1, False)
-    ingest_event(settings, event)
-
-    async def run():
-        entered, sent = asyncio.Event(), asyncio.Event()
-        stop_first = True
-
-        async def handler(request):
-            if request.url.path.endswith("chat/completions"):
-                entered.set()
-                if stop_first:
-                    await asyncio.Event().wait()
-                return httpx.Response(
-                    200,
-                    json={
-                        "choices": [
-                            {
-                                "finish_reason": "stop",
-                                "message": {
-                                    "content": '{"reply":"Какие размеры дивана вам нужны?","lead":{}}'
-                                },
-                            }
-                        ]
-                    },
-                )
-            sent.set()
-            return httpx.Response(200, json=[{"messageId": "sent"}])
-
-        transport = httpx.MockTransport(handler)
-        first = create_app(settings, transport=transport)
-        async with first.router.lifespan_context(first):
-            await asyncio.wait_for(entered.wait(), 2)
-            await update(first.state.connectors, enabled=False)
-        assert query(settings, "SELECT status FROM jobs")[0]["status"] == "pending"
-        assert query(settings, "SELECT * FROM outgoing_attempts") == []
-        stop_first = False
-        restarted = create_app(settings, transport=transport)
-        async with restarted.router.lifespan_context(restarted):
-            assert restarted.state.connectors.enabled_ids == []
-            await update(restarted.state.connectors, enabled=True)
-            await asyncio.wait_for(sent.wait(), 2)
-        assert query(settings, "SELECT status FROM outgoing_attempts")[0]["status"] == "sent"
-        assert query(settings, "SELECT status FROM jobs")[0]["status"] == "done"
 
     asyncio.run(run())

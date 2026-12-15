@@ -1,4 +1,4 @@
-"""Application settings for local development and isolated server environments."""
+"""Shared project configuration for the backend, panel and test dialogue CLI."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from dotenv import dotenv_values
 
 from ai_consultant_bot.webhooks import build_webhook_url
 
-DEFAULT_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
+DEFAULT_ENV_FILE = Path.cwd() / ".env"
 SECRET_FIELDS = (
     "umnico_login",
     "umnico_password",
@@ -27,20 +27,13 @@ SECRET_FIELDS = (
 
 @dataclass(frozen=True)
 class Settings:
-    environment: str = "local"
     public_base_url: str = ""
     register_webhook: bool = True
     database_path: Path = Path("data/consultant.sqlite3")
     knowledge_base_path: Path = Path("knowledge_base")
+    v2_knowledge_file: Path | None = field(default=None, repr=False)
     log_level: str = "INFO"
     default_model: str = "openai/gpt-6.1-sol"
-    decision_api_model: str = "typesafe/jev-1.13"
-    decision_min_confidence: float = 0.80
-    # Retired Chat Completions settings; never used by the Jev layer.
-    decision_model: str = ""
-    support_model: str = ""
-    decision_max_tokens: int = 256
-    decision_timeout: float = 10.0
     # Legacy bootstrap only; saved connector settings take precedence.
     umnico_enabled: bool = False
     umnico_base_url: str = "https://api.umnico.com"
@@ -70,40 +63,23 @@ class Settings:
     database_timeout: float = 5.0
     token_refresh_margin: float = 30.0
     max_completion_tokens: int = 1000
-    processing_poll_interval: float = 1.0
     history_context_messages: int = 30
     history_context_chars: int = 16000
     knowledge_file_max_bytes: int = 1_048_576
-    knowledge_max_chars: int = 50_000
-    knowledge_max_documents: int = 100
-    post_context_chars: int = 1500
     consultation_reply_max_chars: int = 450
-    lead_field_max_chars: int = 300
     panel_host: str = "127.0.0.1"
     panel_port: int = 8501
     panel_page_size: int = 50
     panel_request_timeout: float = 30.0
-    model_test_env_file: Path | None = None
     panel_refresh_interval: float = 10.0
     panel_history_refresh_interval: float = 3.0
     model_max_chars: int = 200
 
-    @property
-    def external_apis_enabled(self) -> bool:
-        return self.environment != "staging"
-
     def __post_init__(self) -> None:
-        if self.environment not in {"local", "staging", "production"}:
-            raise ValueError("APP_ENV must be local, staging or production")
         if self.public_base_url:
             build_webhook_url(self.public_base_url, "validation")
-        if self.environment != "local":
-            if not self.database_path.is_absolute() or not self.knowledge_base_path.is_absolute():
-                raise ValueError("Server data and knowledge paths must be absolute")
-            if self.server_host != "127.0.0.1":
-                raise ValueError("Server environments must listen on IPv4 loopback")
-        if self.environment == "production" and not self.public_base_url:
-            raise ValueError("PUBLIC_BASE_URL is required in production")
+        if self.server_host != "127.0.0.1":
+            raise ValueError("Backend must listen on IPv4 localhost")
         if self.openrouter_proxy_url:
             try:
                 proxy = httpx.URL(self.openrouter_proxy_url)
@@ -126,11 +102,9 @@ class Settings:
             "connect_timeout",
             "read_timeout",
             "openrouter_read_timeout",
-            "decision_timeout",
             "database_timeout",
             "server_startup_timeout",
             "server_shutdown_timeout",
-            "processing_poll_interval",
             "panel_request_timeout",
             "panel_refresh_interval",
             "panel_history_refresh_interval",
@@ -142,17 +116,11 @@ class Settings:
             raise ValueError("token_refresh_margin must be finite and nonnegative")
         if self.max_completion_tokens <= 0:
             raise ValueError("max_completion_tokens must be positive")
-        if type(self.decision_max_tokens) is not int or not 16 <= self.decision_max_tokens <= 2048:
-            raise ValueError("decision_max_tokens must be between 16 and 2048")
         for name in (
             "history_context_messages",
             "history_context_chars",
             "knowledge_file_max_bytes",
-            "knowledge_max_chars",
-            "knowledge_max_documents",
-            "post_context_chars",
             "consultation_reply_max_chars",
-            "lead_field_max_chars",
             "panel_page_size",
             "model_max_chars",
         ):
@@ -168,23 +136,12 @@ class Settings:
             raise ValueError("History and webhook limits must be positive")
         if self.webhook_limit <= 0 or not self.webhook_name.strip():
             raise ValueError("Webhook limit and name must be set")
-        if not self.default_model.strip():
-            raise ValueError("DEFAULT_MODEL must not be empty")
         if (
-            type(self.decision_min_confidence) not in (int, float)
-            or not math.isfinite(self.decision_min_confidence)
-            or not 0 <= self.decision_min_confidence <= 1
+            not self.default_model.strip()
+            or len(self.default_model) > self.model_max_chars
+            or any(c.isspace() for c in self.default_model)
         ):
-            raise ValueError("decision_min_confidence must be between 0 and 1")
-        if not self.decision_api_model:
-            raise ValueError("decision_api_model must not be empty")
-        for model in (self.decision_api_model, self.decision_model, self.support_model):
-            if (
-                not isinstance(model, str)
-                or len(model) > self.model_max_chars
-                or any(char.isspace() for char in model)
-            ):
-                raise ValueError("Invalid role model identifier")
+            raise ValueError("Invalid DEFAULT_MODEL")
         if self.log_level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
             raise ValueError("Invalid LOG_LEVEL")
 
@@ -192,26 +149,15 @@ class Settings:
 def load_settings(
     env_file: Path | None = None, *, environ: Mapping[str, str] | None = None
 ) -> Settings:
-    """Load secrets and deployment settings, with process values taking precedence.
+    """Read the project .env without parent search or environment mutation.
 
-    AI_CONSULTANT_ENV_FILE selects an explicit file outside the source tree.
-    Server processes must select a file; they never fall back to the local .env.
-    No parent search, interpolation, environment mutation or network access occurs.
+    Process values take precedence. An explicit path is available for isolated
+    tests and embedding; all application entry points use DEFAULT_ENV_FILE.
     """
     process = os.environ if environ is None else environ
     values: dict[str, str] = {}
-    selected_file = process.get("AI_CONSULTANT_ENV_FILE", "").strip()
-    explicit_file = env_file is not None or bool(selected_file)
-    if process.get("APP_ENV", "local").strip() != "local" and not explicit_file:
-        raise ValueError("Server environments require AI_CONSULTANT_ENV_FILE")
-    path = (
-        env_file
-        if env_file is not None
-        else Path(selected_file)
-        if selected_file
-        else DEFAULT_ENV_FILE
-    )
-    if explicit_file or path.exists():
+    path = DEFAULT_ENV_FILE if env_file is None else env_file
+    if env_file is not None or path.exists():
         with path.open(encoding="utf-8") as stream:
             values.update(
                 (key, value)
@@ -227,10 +173,10 @@ def load_settings(
         value = values[key]
         kwargs[name] = value if name == "umnico_password" else value.strip()
     for key, name in {
-        "APP_ENV": "environment",
         "PUBLIC_BASE_URL": "public_base_url",
         "SERVER_HOST": "server_host",
         "LOG_LEVEL": "log_level",
+        "DEFAULT_MODEL": "default_model",
         "UMNICO_USER_ID": "umnico_user_id",
     }.items():
         if key in values:
@@ -244,8 +190,8 @@ def load_settings(
             if not value:
                 raise ValueError(f"{name.upper()} must not be empty")
             kwargs[name] = Path(value)
-    if value := values.get("AI_CONSULTANT_MODEL_TEST_ENV_FILE", "").strip():
-        kwargs["model_test_env_file"] = Path(value)
+    if value := values.get("AI_CONSULTANT_V2_KNOWLEDGE_FILE", "").strip():
+        kwargs["v2_knowledge_file"] = Path(value)
     if "UMNICO_ENABLED" in values:
         value = values["UMNICO_ENABLED"].strip().lower()
         if value not in {"true", "false"}:
@@ -256,4 +202,8 @@ def load_settings(
         if value not in {"true", "false"}:
             raise ValueError("REGISTER_WEBHOOK must be true or false")
         kwargs["register_webhook"] = value == "true"
+    for name in ("database_path", "knowledge_base_path", "v2_knowledge_file"):
+        value = kwargs.get(name, getattr(Settings(), name))
+        if value is not None:
+            kwargs[name] = value if value.is_absolute() else path.resolve().parent / value
     return Settings(**kwargs)

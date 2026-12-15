@@ -24,4 +24,3 @@ class UmnicoConfig:
     connect_timeout: float = 5.0
     read_timeout: float = 20.0
     token_refresh_margin: float = 30.0
-    external_apis_enabled: bool = True

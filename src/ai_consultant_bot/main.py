@@ -67,16 +67,8 @@ async def run_application(settings: Settings, tunnel_url: str | None = None) -> 
         )
     )
     server_task = asyncio.create_task(serve_backend(server))
-    registration_task = (
-        asyncio.create_task(register_when_ready(server, settings, public_url))
-        if settings.external_apis_enabled
-        else None
-    )
+    registration_task = asyncio.create_task(register_when_ready(server, settings, public_url))
     try:
-        if registration_task is None:
-            logger.info("Запуск без регистрации webhook.")
-            await server_task
-            return 0
         done, _ = await asyncio.wait(
             (server_task, registration_task),
             return_when=asyncio.FIRST_COMPLETED,
@@ -95,9 +87,8 @@ async def run_application(settings: Settings, tunnel_url: str | None = None) -> 
         logger.error("Не удалось запустить сервер или дождаться его готовности.")
         return 1
     finally:
-        if registration_task is not None:
-            registration_task.cancel()
-            await asyncio.gather(registration_task, return_exceptions=True)
+        registration_task.cancel()
+        await asyncio.gather(registration_task, return_exceptions=True)
         server.should_exit = True
         try:
             async with asyncio.timeout(settings.server_shutdown_timeout):
@@ -116,7 +107,7 @@ def main(settings: Settings | None = None, tunnel_url: str | None = None) -> int
         return 1
     configure_logging(settings.log_level)
     try:
-        if needs_public_url(settings) and settings.external_apis_enabled:
+        if needs_public_url(settings):
             tunnel_url = tunnel_url or settings.public_base_url
             if not tunnel_url:
                 tunnel_url = prompt_tunnel_url()

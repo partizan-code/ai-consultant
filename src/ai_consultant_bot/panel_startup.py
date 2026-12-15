@@ -34,14 +34,13 @@ def main() -> int:
         "--server.headless=true",
         "--browser.gatherUsageStats=false",
     ]
-    if settings.environment != "local":
-        command.extend(
-            [
-                "--server.fileWatcherType=none",
-                "--server.enableCORS=true",
-                "--server.enableXsrfProtection=true",
-            ]
-        )
+    command.extend(
+        [
+            "--server.fileWatcherType=none",
+            "--server.enableCORS=true",
+            "--server.enableXsrfProtection=true",
+        ]
+    )
     if settings.public_base_url:
         url = httpx.URL(settings.public_base_url)
         command.extend(

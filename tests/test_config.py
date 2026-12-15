@@ -23,7 +23,7 @@ def test_explicit_file_and_environment_precedence(tmp_path: Path) -> None:
     settings = load_settings(path, environ={"UMNICO_LOGIN": "process-login"})
     assert settings.umnico_login == "process-login"
     assert settings.umnico_password == " password "
-    assert settings.database_path == Path("data/test.sqlite3")
+    assert settings.database_path == tmp_path / "data/test.sqlite3"
 
 
 def test_missing_default_file_does_not_discover_files_or_mutate_environment(
@@ -54,55 +54,14 @@ def test_default_file_is_loaded_independently_of_working_directory(
     assert load_settings(environ={}).admin_token == "file-secret"
 
 
-def test_deployment_settings_are_loaded_and_other_settings_stay_in_python(tmp_path: Path) -> None:
-    path = tmp_path / ".env"
-    path.write_text("SERVER_PORT=8100\n", encoding="utf-8")
-    settings = load_settings(path, environ={"DEFAULT_MODEL": "ignored/model"})
-    assert settings == Settings(server_port=8100)
-    assert Settings(server_port=9000).server_port == 9000
-
-
-def test_server_file_and_process_overrides(tmp_path: Path) -> None:
-    path = tmp_path / "production.env"
-    path.write_text(
-        f"APP_ENV=production\nPUBLIC_BASE_URL=https://ai.example.org\n"
-        f"DATABASE_PATH={tmp_path.as_posix()}/production.sqlite3\n"
-        f"KNOWLEDGE_BASE_PATH={tmp_path.as_posix()}/knowledge\n"
-        "SERVER_PORT=8100\nPANEL_PORT=8501\nREGISTER_WEBHOOK=false\nADMIN_TOKEN=file-token\n",
-        encoding="utf-8",
-    )
-    settings = load_settings(
-        environ={
-            "AI_CONSULTANT_ENV_FILE": str(path),
-            "SERVER_PORT": "8105",
-            "ADMIN_TOKEN": "process-token",
-        }
-    )
-    assert settings.environment == "production"
-    assert settings.public_base_url == "https://ai.example.org"
-    assert settings.database_path == tmp_path / "production.sqlite3"
-    assert settings.server_port == 8105
-    assert settings.admin_token == "process-token"
-    assert not settings.register_webhook
-
-
-def test_server_does_not_fall_back_to_local_secrets(tmp_path: Path) -> None:
-    (tmp_path / ".env").write_text("ADMIN_TOKEN=local-secret\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="AI_CONSULTANT_ENV_FILE"):
-        load_settings(environ={"APP_ENV": "staging"})
-
-
 @pytest.mark.parametrize(
     "content",
     [
         "SERVER_PORT=invalid",
         "REGISTER_WEBHOOK=yes",
         "DATABASE_PATH=",
-        "APP_ENV=prod",
         "PUBLIC_BASE_URL=http://ai.example.org",
         "PUBLIC_BASE_URL=https://ai.example.org/private-token",
-        "APP_ENV=production",
-        "APP_ENV=staging",
     ],
 )
 def test_invalid_deployment_file_fails_closed(tmp_path: Path, content: str) -> None:
@@ -133,7 +92,6 @@ def test_explicit_missing_file_raises(tmp_path: Path) -> None:
         {"server_shutdown_timeout": 0},
         {"webhook_limit": 0},
         {"webhook_name": " "},
-        {"processing_poll_interval": 0},
         {"panel_refresh_interval": 0},
         {"panel_refresh_interval": float("nan")},
         {"panel_refresh_interval": float("inf")},
@@ -143,11 +101,7 @@ def test_explicit_missing_file_raises(tmp_path: Path) -> None:
         {"history_context_messages": 0},
         {"history_context_chars": 0},
         {"knowledge_file_max_bytes": 0},
-        {"knowledge_max_chars": 0},
-        {"knowledge_max_documents": 0},
-        {"post_context_chars": 0},
         {"consultation_reply_max_chars": 0},
-        {"lead_field_max_chars": 0},
     ],
 )
 def test_invalid_configuration(values: dict) -> None:
@@ -216,3 +170,31 @@ def test_step_two_configuration() -> None:
         20,
         2048,
     )
+
+
+def test_one_project_file_ignores_retired_selectors_and_resolves_paths(tmp_path):
+    path = tmp_path / ".env"
+    path.write_text(
+        "DEFAULT_MODEL=openai/synthetic\nADMIN_TOKEN=synthetic-admin\n"
+        "OPENROUTER_API_KEY=synthetic-model\nDATABASE_PATH=data/synthetic.sqlite3\n",
+        encoding="utf-8",
+    )
+    settings = load_settings(
+        environ={
+            "APP_ENV": "staging",
+            "AI_CONSULTANT_ENV_FILE": str(tmp_path / "missing.env"),
+            "AI_CONSULTANT_MODEL_TEST_ENV_FILE": str(tmp_path / "missing-model.env"),
+        }
+    )
+    assert settings.default_model == "openai/synthetic"
+    assert settings.admin_token == "synthetic-admin"
+    assert settings.openrouter_api_key == "synthetic-model"
+    assert settings.database_path == tmp_path / "data/synthetic.sqlite3"
+    assert not hasattr(settings, "environment")
+    assert not hasattr(settings, "model_test_env_file")
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "example.org", "::"])
+def test_backend_rejects_non_loopback_binding(host):
+    with pytest.raises(ValueError, match="localhost"):
+        Settings(server_host=host)

@@ -56,7 +56,6 @@ def test_production_uses_configured_origin_without_prompt(
 ) -> None:
     settings = replace(
         settings,
-        environment="production",
         public_base_url="https://ai.example.org",
         database_path=tmp_path / "db.sqlite3",
         knowledge_base_path=tmp_path / "knowledge",
@@ -69,31 +68,14 @@ def test_production_uses_configured_origin_without_prompt(
     run.assert_awaited_once_with(settings, "https://ai.example.org")
 
 
-def test_staging_starts_without_credentials_or_prompt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    settings = Settings(
-        environment="staging",
-        database_path=tmp_path / "stage.sqlite3",
-        knowledge_base_path=tmp_path / "knowledge",
-    )
-    monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("Unexpected prompt"))
-    run = AsyncMock(return_value=0)
-    monkeypatch.setattr(startup, "run_application", run)
-    assert startup.main(settings) == 0
-    run.assert_awaited_once_with(settings, None)
-
-
-@pytest.mark.parametrize("staging", [True, False])
 def test_startup_without_registration_still_runs_server(
-    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, staging: bool
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings = replace(
         settings,
-        environment="staging" if staging else "local",
         database_path=tmp_path / "stage.sqlite3",
         knowledge_base_path=tmp_path / "knowledge",
-        register_webhook=staging,  # Even true must not enable registration on staging.
+        register_webhook=False,
     )
     served = []
 
@@ -108,9 +90,12 @@ def test_startup_without_registration_still_runs_server(
             served.append(True)
 
     monkeypatch.setattr(startup.uvicorn, "Server", Server)
-    monkeypatch.setattr(startup, "register_when_ready", AsyncMock())
+    registration = AsyncMock()
+    monkeypatch.setattr(startup, "register_when_ready", registration)
     assert asyncio.run(startup.run_application(settings)) == 0
     assert served == [True]
+    # Each connector decides from its saved configuration; a bootstrap flag must not skip it.
+    registration.assert_awaited_once()
 
 
 def test_server_lifespan_failure_without_registration_is_an_error(

@@ -23,8 +23,6 @@ def backend(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         settings={"model": "chosen/model"},
         connectors=[],
         paused=True,
-        suggestion_text="Ответ",
-        suggestion_failure=False,
         attempts=[],
         calls=[],
         comment=False,
@@ -69,8 +67,6 @@ def backend(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             return state.settings
         if path == "status":
             return state.status
-        if path == "knowledge/reload":
-            return {"documents": 2}
         if path == "chats" or path.startswith("chats?offset="):
             offset = int(path.partition("offset=")[2] or 0)
             return {
@@ -120,10 +116,6 @@ def backend(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             return payload
         if path == "chats/1/import-history":
             return {"imported": 0}
-        if path.endswith("/suggestion"):
-            if state.suggestion_failure:
-                raise PanelError("Не удалось получить подсказку")
-            return {"text": state.suggestion_text}
         if path.endswith("/send-text"):
             state.paused = True
             state.attempts.append(
@@ -158,27 +150,18 @@ def button(app: AppTest, label: str):
     return next(item for item in app.button if item.label == label)
 
 
-@pytest.mark.parametrize("test_chat", [False, True])
 @pytest.mark.parametrize(
     "phone,display",
     [("+375294911911", "+375 29 491-19-11"), ("старый номер", "старый номер")],
 )
-def test_phone_card_formats_without_modifying_contact_or_calling_backend(
-    backend, test_chat, phone, display
-):
+def test_phone_card_formats_without_modifying_contact_or_calling_backend(backend, phone, display):
     backend.phone = phone
     app = panel()
-    if test_chat:
-        app.button(key="test_chat_tab").click().run()
-        app.session_state["test_chat_state"]["lead"]["phone"] = phone
-        app.run()
     assert not app.exception
     texts = [item.value for item in app.text]
     assert display in texts
     assert not any("оператор" in value.casefold() for value in texts)
     assert backend.phone == phone
-    if test_chat:
-        assert app.session_state["test_chat_state"]["lead"]["phone"] == phone
     assert all(method == "GET" for method, _, _ in backend.calls)
 
 
@@ -198,250 +181,6 @@ def test_pinned_test_chat_is_available_without_customer_chats(backend: SimpleNam
     assert all(method == "GET" for method, _, _ in backend.calls)
 
 
-def test_test_chat_reset_clears_draft_history_lead_and_does_not_replay(
-    backend: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from copy import deepcopy
-
-    requests = []
-
-    def reply_request(settings, method, path, payload):
-        assert method == "POST" and path == "test-chat/reply"
-        assert (
-            settings.panel_request_timeout
-            > settings.decision_timeout
-            + settings.openrouter_read_timeout
-            + settings.connect_timeout
-        )
-        requests.append(deepcopy(payload))
-        state = deepcopy(payload["state"])
-        state["history"] += [
-            {"direction": "incoming", "text": payload["text"]},
-            {"direction": "outgoing", "text": "Какой диван нужен?"},
-        ]
-        state["lead"]["city"] = payload["text"]
-        return {"reply": "Какой диван нужен?", "state": state, "model": "selected/model"}
-
-    monkeypatch.setattr("ai_consultant_bot.model_sandbox_panel.admin_request", reply_request)
-    app = panel()
-    app.button(key="test_chat_tab").click().run()
-    app.text_area[0].set_value("Минск")
-    button(app, "Отправить сообщение").click().run()
-    assert not app.exception and len(requests) == 1
-    assert app.session_state["test_chat_state"]["lead"]["city"] == "Минск"
-    assert len(app.chat_message) == 2 and app.text_area[0].value == ""
-    app.run()
-    assert len(requests) == 1
-    # Leaving the test chat and returning preserves its session data.
-    app.button(key="chat_tab_1").click().run()
-    app.button(key="test_chat_tab").click().run()
-    assert len(app.chat_message) == 2
-    previous_session = dict(app.session_state["test_chat_state"])
-    app.text_area[0].set_value("Не отправлять").run()
-    app.button(key="test_chat_reset").click().run()
-    app.run()
-    assert not app.exception and not app.chat_message and app.text_area[0].value == ""
-    assert all(value is None for value in app.session_state["test_chat_state"]["lead"].values())
-    assert not app.session_state["test_chat_state"]["payment_options_mentioned"]
-    reset_state = app.session_state["test_chat_state"]
-    assert reset_state["conversation_id"] == previous_session["conversation_id"]
-    assert reset_state["session_id"] != previous_session["session_id"]
-    assert reset_state["session_generation"] == previous_session["session_generation"] + 1
-    app.button(key="test_chat_reset").click().run()
-    assert len(requests) == 1
-    app.text_area[0].set_value("Гомель")
-    button(app, "Отправить сообщение").click().run()
-    assert not app.exception and len(requests) == 2
-    assert requests[1]["state"]["history"] == []
-    assert all(value is None for value in requests[1]["state"]["lead"].values())
-    assert app.session_state["test_chat_state"]["lead"]["city"] == "Гомель"
-    assert not backend.attempts
-    assert all(method == "GET" for method, _, _ in backend.calls)
-
-
-@pytest.mark.parametrize("with_usage", [False, True])
-def test_test_chat_backend_failure_keeps_draft_and_dialogue(
-    backend: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
-    with_usage: bool,
-) -> None:
-    from ai_consultant_bot.ai_core.contracts import AgentError, AgentResult, AgentStatus, StepResult
-    from ai_consultant_bot.ai_core.diagnostics import llm_usage_trace
-    from ai_consultant_bot.model_usage import ModelUsage
-
-    trace = (
-        llm_usage_trace(
-            None,
-            (
-                StepResult(
-                    "support",
-                    AgentResult(
-                        AgentStatus.FAILED,
-                        error=AgentError("openrouter", "http_error"),
-                        usage=ModelUsage(),
-                    ),
-                ),
-            ),
-        )
-        if with_usage
-        else None
-    )
-
-    def failed_reply(*args, **kwargs):
-        raise PanelError("Тестовый ответ недоступен", usage_trace=trace)
-
-    monkeypatch.setattr("ai_consultant_bot.model_sandbox_panel.admin_request", failed_reply)
-    app = panel()
-    app.button(key="test_chat_tab").click().run()
-    app.text_area[0].set_value("Минск")
-    button(app, "Отправить сообщение").click().run()
-    assert not app.exception and app.error[0].value == "Тестовый ответ недоступен"
-    assert app.text_area[0].value == "Минск" and not app.chat_message
-    assert app.session_state["test_chat_state"]["history"] == []
-    if with_usage:
-        assert len(app.table) == 1
-        assert app.table[0].value.iloc[0]["USD"] == "—"
-        assert any(
-            "Итог неполный — стоимость Support недоступна." in text.value for text in app.text
-        )
-    else:
-        assert not app.table
-
-
-@pytest.mark.parametrize(
-    "planner_status,planner_label",
-    [
-        ("planned", "Поисковые запросы подготовлены"),
-        ("original_text_fallback", "Использованы исходное очищенное сообщение и история"),
-    ],
-)
-def test_agent_diagnostics_belong_to_each_reply_and_clear_with_test_chat(
-    backend: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, planner_status, planner_label
-) -> None:
-    from copy import deepcopy
-
-    calls = []
-
-    def reply_request(settings, method, path, payload):
-        calls.append(deepcopy(payload))
-        index = len(calls)
-        state = deepcopy(payload["state"])
-        state["history"] += [
-            {"direction": "incoming", "text": payload["text"]},
-            {"direction": "outgoing", "text": f"Ответ {index}"},
-        ]
-        return {
-            "reply": f"Ответ {index}",
-            "state": state,
-            "model": "selected/model",
-            "trace": {
-                "request_id": f"request-{index}",
-                "workflow_id": "knowledge_support" if index == 1 else "legacy_consultation",
-                "status": "success",
-                "steps": [
-                    {"stage": "decision", "status": "success" if index == 1 else "fallback"},
-                    *(
-                        [
-                            {
-                                "stage": "knowledge",
-                                "status": "success",
-                                "query_planner_status": planner_status,
-                            }
-                        ]
-                        if index == 1
-                        else []
-                    ),
-                    {
-                        "stage": "support" if index == 1 else "legacy_consultation",
-                        "status": "success",
-                    },
-                ],
-                "sources": [{"source": "service.md", "evidence_id": "evidence-1"}]
-                if index == 1
-                else [],
-                "context_sources": [] if index == 1 else ["catalog.md"],
-                **(
-                    {
-                        "knowledge_support": {
-                            "retrieval": {
-                                "queries": [
-                                    "доставка синтетический-город",
-                                    "согласование логистика",
-                                ],
-                                "planner_status": planner_status,
-                                "evidence": [
-                                    {
-                                        "source": "service.md",
-                                        "evidence_id": "evidence-1",
-                                        "relevance": 7.25,
-                                        "text": "Полный ограниченный фрагмент доставки <script>данные</script>",
-                                    },
-                                    {
-                                        "source": "other.md",
-                                        "evidence_id": "evidence-2",
-                                        "relevance": 1.5,
-                                        "text": "Другой найденный фрагмент",
-                                    },
-                                ],
-                            },
-                            "support": {
-                                "kind": "answer",
-                                "selected_evidence_ids": ["evidence-1"],
-                                "unused_evidence_ids": ["evidence-2"],
-                            },
-                        }
-                    }
-                    if index == 1
-                    else {}
-                ),
-            },
-        }
-
-    monkeypatch.setattr("ai_consultant_bot.model_sandbox_panel.admin_request", reply_request)
-    app = panel()
-    app.button(key="test_chat_tab").click().run()
-    for text in ("Условия доставки?", "Нужен диван"):
-        app.text_area[0].set_value(text)
-        button(app, "Отправить сообщение").click().run()
-    assert not app.exception and len(app.chat_message) == 4
-    assert [item.label for item in app.expander] == ["Работа агентов"] * 2
-    assert all(not item.proto.expanded for item in app.expander)
-    first = " ".join(item.value for item in app.chat_message[1].text)
-    second = " ".join(item.value for item in app.chat_message[3].text)
-    assert "request-1" in first and "request-2" not in first
-    assert "knowledge_support" in first and "service.md · evidence-1" in first
-    assert f"Планирование запросов (Planner): {planner_label}" in first
-    for text in (
-        "Количество запросов: 2",
-        "доставка синтетический-город",
-        "согласование логистика",
-        "relevance=7.2500 · Выбран Support",
-        "relevance=1.5000 · Не выбран Support",
-        "Полный ограниченный фрагмент доставки <script>данные</script>",
-        "Другой найденный фрагмент",
-        "SupportKind: answer",
-        "Выбранные Evidence ID: evidence-1",
-        "Не выбранные Evidence ID: evidence-2",
-    ):
-        assert text in first and text not in second
-    assert "Переход к Legacy" not in first
-    assert "request-2" in second and "request-1" not in second
-    assert "legacy_consultation" in second and "catalog.md" in second
-    assert "Decision Layer — Переход к Legacy" in second
-    assert "Планирование запросов (Planner)" not in second
-    assert any("не отмечает использованные" in item.value for item in app.chat_message[3].caption)
-    assert "trace" not in calls[1]["state"]
-    app.run()
-    assert len(calls) == 2 and len(app.expander) == 2
-    app.button(key="chat_tab_1").click().run()
-    assert not any(item.label == "Работа агентов" for item in app.expander)
-    app.button(key="test_chat_tab").click().run()
-    assert len(app.expander) == 2
-    app.button(key="test_chat_reset").click().run()
-    assert not app.chat_message and not app.expander
-
-
 def test_test_chat_is_present_in_production_and_old_section_migrates(
     backend: SimpleNamespace,
 ) -> None:
@@ -449,7 +188,7 @@ def test_test_chat_is_present_in_production_and_old_section_migrates(
         "from pathlib import Path\n"
         "from ai_consultant_bot.panel import render_panel\n"
         "from ai_consultant_bot.config import Settings\n"
-        "render_panel(Settings(environment='production', public_base_url='https://example.org', "
+        "render_panel(Settings(public_base_url='https://example.org', "
         "database_path=Path.cwd() / 'unused.sqlite3', knowledge_base_path=Path.cwd() / 'unused-kb', "
         "admin_token='synthetic-admin'))\n"
     )
@@ -460,115 +199,12 @@ def test_test_chat_is_present_in_production_and_old_section_migrates(
     assert app.button(key="test_chat_tab").proto.type == "primary"
 
 
-def test_panel_settings_status_and_reload(backend: SimpleNamespace) -> None:
-    app = panel()
-    assert not app.exception
-    app.radio(key="panel_section").set_value("Настройки").run()
-    app.text_input[0].set_value("new/model")
-    app.text_input(key="settings_decision_api_model").set_value("fast/model")
-    app.text_input(key="settings_support_model").set_value("support/model")
-    app.number_input(key="settings_decision_min_confidence").set_value(0.85)
-    app.text_area(key="settings_decision_policy").set_value("Новая инструкция Decision.")
-    app.text_area(key="settings_decision_clarification_policy").set_value(
-        "Новая инструкция Clarify."
-    )
-    app.text_area(key="settings_decision_multiple_intents_policy").set_value(
-        "Новая инструкция Multi."
-    )
-    app.text_area(key="settings_support_system_prompt").set_value("Новая инструкция Support.")
-    app.text_area(key="settings_sales_system_prompt").set_value("Новая инструкция Sales.")
-    app.text_area(key="settings_knowledge_query_planner_prompt").set_value(
-        "Новая инструкция Planner."
-    )
-    button(app, "Сохранить настройки").click().run()
-    assert backend.settings == {
-        "model": "new/model",
-        "decision_api_model": "fast/model",
-        "support_model": "support/model",
-        "decision_min_confidence": 0.85,
-        "decision_policy": "Новая инструкция Decision.",
-        "decision_clarification_policy": "Новая инструкция Clarify.",
-        "decision_multiple_intents_policy": "Новая инструкция Multi.",
-        "support_system_prompt": "Новая инструкция Support.",
-        "sales_system_prompt": "Новая инструкция Sales.",
-        "knowledge_query_planner_prompt": "Новая инструкция Planner.",
-    }
-    button(app, "Обновить базу знаний").click().run()
-    assert any("документов — 2" in item.value for item in app.success)
-    app.radio(key="panel_section").set_value("Состояние").run()
-    assert not app.exception and len(app.warning) == 1
-
-
-@pytest.mark.parametrize(
-    "enabled,reason,kind,message",
-    [
-        (
-            False,
-            "staging",
-            "info",
-            "Автоматическая обработка клиентских обращений отключена в режиме staging.",
-        ),
-        (
-            False,
-            "missing_openrouter_key",
-            "warning",
-            "Ключ OpenRouter не задан; обработчик консультаций выключен.",
-        ),
-        (
-            False,
-            None,
-            "warning",
-            "Автоматическая обработка клиентских обращений отключена.",
-        ),
-        (True, None, None, None),
-    ],
-)
-def test_panel_worker_status_uses_backend_reason(
-    backend: SimpleNamespace,
-    enabled: bool,
-    reason: str | None,
-    kind: str | None,
-    message: str | None,
-) -> None:
-    backend.status["worker_enabled"] = enabled
-    if reason is not None:
-        backend.status["worker_disabled_reason"] = reason
-    # The panel uses local Settings, so staging must be identified by the backend.
-    app = panel()
-    app.radio(key="panel_section").set_value("Состояние").run()
-    assert not app.exception
-    if kind == "info":
-        assert message in [item.value for item in app.info]
-        assert not app.warning
-    elif kind == "warning":
-        assert [item.value for item in app.warning] == [message]
-    else:
-        assert not app.warning
-        assert not any("обработк" in item.value.lower() for item in app.info)
-
-
-def test_panel_activation_keeps_editor_and_hides_suggestion_button(
-    backend: SimpleNamespace,
-) -> None:
-    app = panel()
-    assert not app.toggle(key="bot_active_1").value
-    app.text_area[0].set_value("Мои правки")
-    app.toggle(key="bot_active_1").set_value(True).run()
-    assert not backend.paused
-    assert app.text_area[0].value == "Мои правки"
-    assert not any(item.label == "Использовать подсказку" for item in app.button)
-    assert [payload for method, path, payload in backend.calls if path == "chats/1/pause"] == [
-        {"paused": False},
-    ]
-    assert not backend.attempts and not app.exception
-
-
 def test_panel_manual_reply_and_refresh_do_not_resend(backend: SimpleNamespace) -> None:
     app = panel()
     app.text_area[0].set_value("Здравствуйте")
     button(app, "Отправить сообщение").click().run()
     assert backend.paused
-    assert not app.toggle(key="bot_active_1").value
+    assert not app.toggle
     assert len(backend.attempts) == 1
     app.run()
     assert len(backend.attempts) == 1 and not app.exception
@@ -782,32 +418,6 @@ def test_panel_http_auth_loopback_and_no_retry() -> None:
     assert "private-" not in str(caught.value)
 
 
-@pytest.mark.parametrize("limit", [False, True])
-def test_panel_knowledge_reload_errors_are_specific_and_safe(limit: bool) -> None:
-    def handler(request):
-        return httpx.Response(
-            409,
-            json={
-                "detail": {
-                    "error_code": "knowledge_limit_exceeded" if limit else "other",
-                    "message": "private-body",
-                }
-            },
-        )
-
-    with pytest.raises(PanelError) as caught:
-        admin_request(
-            Settings(admin_token="synthetic-admin"),
-            "POST",
-            "knowledge/reload",
-            transport=httpx.MockTransport(handler),
-        )
-    message = str(caught.value)
-    assert "Предыдущая загруженная версия сохранена" in message
-    assert ("Превышен лимит" if limit else "UTF-8") in message
-    assert "private-body" not in message
-
-
 @pytest.mark.parametrize("status", [302, 400, 401, 404, 409, 503])
 def test_panel_http_errors_are_safe(status: int) -> None:
     def handler(request):
@@ -885,7 +495,6 @@ def test_server_panel_uses_public_origin_and_keeps_browser_protection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings = Settings(
-        environment="production",
         public_base_url="https://ai.example.org",
         database_path=tmp_path / "db.sqlite3",
         knowledge_base_path=tmp_path / "knowledge",
@@ -1048,11 +657,11 @@ def test_history_timer_does_not_refresh_other_data_or_editor(
     assert not app.exception and backend.calls == [("GET", "chats/1", None)]
     assert app.chat_message[0].text[0].value == "Новое сообщение клиента"
     assert app.session_state["manual_text_1_0"] == "Набираемый ответ"
-    assert not app.session_state["bot_active_1"]
+    assert not app.toggle
     history_count = len(history_runs)
     timer.interval = 10.0
     app.run()
-    assert not app.exception and app.session_state["bot_active_1"]
+    assert not app.exception and not app.toggle
     assert len(history_runs) == history_count
     assert app.session_state["manual_text_1_0"] == "Набираемый ответ"
 
@@ -1208,22 +817,6 @@ def test_compact_messages_keep_text_context_and_import_marker(
     assert not app.chat_message[1].get("image")
 
 
-def test_grouped_chat_uses_direct_route_for_suggestion(
-    backend: SimpleNamespace,
-) -> None:
-    backend.reply_chat_id = 2  # The first event was a comment, Direct arrived later.
-    backend.chats[0]["source_types"] = "comment,message"
-    app = panel()
-    assert not app.exception and not button(app, "Использовать подсказку").disabled
-    assert not button(app, "Отправить сообщение").disabled
-    app.text_area[0].set_value("Ответ в существующий Direct")
-    button(app, "Отправить сообщение").click().run()
-    assert not app.exception
-    sends = [path for method, path, _ in backend.calls if method == "POST"]
-    assert sends == ["chats/2/send-text"]
-    assert len(backend.attempts) == 1
-
-
 def test_timer_recovers_from_backend_error(
     backend: SimpleNamespace, timer: SimpleNamespace
 ) -> None:
@@ -1236,7 +829,7 @@ def test_timer_recovers_from_backend_error(
     backend.paused = True
     app.run()
     assert not app.exception and not app.error
-    assert not app.toggle(key="bot_active_1").value
+    assert not app.toggle
     assert all(method == "GET" for method, _, _ in backend.calls)
 
 
@@ -1352,15 +945,6 @@ def test_timer_keeps_settings_edits_and_shows_current_saved_values(
     app = panel()
     app.radio(key="panel_section").set_value("Настройки").run()
     app.session_state["settings_model"] = "unsaved/model"
-    app.session_state["settings_support_system_prompt"] = "Несохранённая инструкция"
-    app.session_state["settings_sales_system_prompt"] = "Несохранённая инструкция Sales"
-    app.session_state["settings_decision_api_model"] = "unsaved/decision"
-    app.session_state["settings_support_model"] = "unsaved/support"
-    app.session_state["settings_decision_policy"] = "Несохранённая инструкция Decision"
-    app.session_state["settings_decision_clarification_policy"] = "Несохранённая инструкция Clarify"
-    app.session_state["settings_decision_multiple_intents_policy"] = (
-        "Несохранённая инструкция Multi"
-    )
     app.run()
     backend.settings = {"model": "external/model"}
     backend.calls.clear()
@@ -1368,19 +952,6 @@ def test_timer_keeps_settings_edits_and_shows_current_saved_values(
     app.run()
     assert not app.exception
     assert app.session_state["settings_model"] == "unsaved/model"
-    assert app.session_state["settings_support_system_prompt"] == "Несохранённая инструкция"
-    assert app.session_state["settings_sales_system_prompt"] == "Несохранённая инструкция Sales"
-    assert app.session_state["settings_decision_api_model"] == "unsaved/decision"
-    assert app.session_state["settings_support_model"] == "unsaved/support"
-    assert app.session_state["settings_decision_policy"] == "Несохранённая инструкция Decision"
-    assert (
-        app.session_state["settings_decision_clarification_policy"]
-        == "Несохранённая инструкция Clarify"
-    )
-    assert (
-        app.session_state["settings_decision_multiple_intents_policy"]
-        == "Несохранённая инструкция Multi"
-    )
     assert any("external/model" in item.value for item in app.caption)
     assert backend.calls == [("GET", "settings", None)]
 
@@ -1403,7 +974,7 @@ def test_section_timer_recovers_from_initial_error(
     if section == "Состояние":
         assert len(app.table) == 1 and not app.warning
     else:
-        assert len(app.text_input) == 3
+        assert len(app.text_input) == 1
     assert all(method == "GET" for method, _, _ in backend.calls)
 
 
@@ -1421,35 +992,6 @@ def test_timer_clamps_chat_page_when_list_shrinks(
     app.run()
     assert not app.exception and not app.text_area
     assert "selected_chat_id" not in app.session_state
-
-
-def test_suggestion_generated_only_on_click_and_replaces_editor(backend: SimpleNamespace) -> None:
-    app = panel()
-    assert not any("Подсказка ИИ" == item.value for item in app.caption)
-    assert not any(path.endswith("/suggestion") for _, path, _ in backend.calls)
-    button(app, "Использовать подсказку").click().run()
-    assert not app.exception and app.text_area[0].value == "Ответ"
-    app.text_area[0].set_value("Мои правки")
-    backend.suggestion_text = "Новая подсказка"
-    button(app, "Использовать подсказку").click().run()
-    assert not app.exception and app.text_area[0].value == "Новая подсказка"
-    assert not app.warning
-    assert len([path for _, path, _ in backend.calls if path.endswith("/suggestion")]) == 2
-    assert not backend.attempts
-    assert not any(item.value == "Новая подсказка" for item in app.text)
-    app.text_area[0].set_value("Редактированный ответ")
-    button(app, "Отправить сообщение").click().run()
-    assert backend.attempts[0]["text"] == "Редактированный ответ"
-    assert app.text_area[0].value == ""
-
-
-def test_suggestion_error_preserves_editor(backend: SimpleNamespace) -> None:
-    app = panel()
-    backend.suggestion_failure = True
-    app.text_area[0].set_value("Мои правки")
-    button(app, "Использовать подсказку").click().run()
-    assert not app.exception and app.text_area[0].value == "Мои правки"
-    assert app.error and not backend.attempts
 
 
 @pytest.mark.parametrize("outcome", ["failed", "blocked", "unknown"])
@@ -1474,7 +1016,7 @@ def test_timer_preserves_editor_without_generating_suggestion(
     assert not history.text_area and not history.button
     assert len(window.text_area) == 1
     assert any(item.label == "Отправить сообщение" for item in window.button)
-    assert any(item.label == "Использовать подсказку" for item in window.button)
+    assert not any(item.label == "Использовать подсказку" for item in window.button)
     app.session_state["manual_text_1_0"] = "Набираемый ответ"
     app.run()
     backend.suggestion_text = "Новая подсказка"

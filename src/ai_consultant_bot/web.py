@@ -1,13 +1,12 @@
-"""Thin FastAPI endpoints and lifecycle for the single-backend consultation worker."""
+"""Authenticated administration, in-memory AI dialogue and passive event ingestion."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import secrets
 import sqlite3
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Any
 
@@ -25,27 +24,20 @@ from ai_consultant_bot.admin import (
     set_pause,
     update_settings,
 )
-from ai_consultant_bot.ai_core.responses import OrchestrationError
-from ai_consultant_bot.ai_core.sandbox_diagnostics import (
-    RetrievalDiagnostics,
-    sandbox_workflow_trace,
-)
-from ai_consultant_bot.ai_core_v2 import V2Dialogue, V2Error
+from ai_consultant_bot.ai_core import V2Dialogue, V2Error
+from ai_consultant_bot.ai_core.knowledge import load_knowledge
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.connectors.catalog import definitions as builtin_definitions
 from ai_consultant_bot.connectors.registry import ConnectorDefinition, ConnectorRegistry
-from ai_consultant_bot.knowledge import KnowledgeBase, KnowledgeLimitError
 from ai_consultant_bot.messaging import (
     get_chat_route,
     import_conversation_history,
     ingest_event,
     send_text,
 )
-from ai_consultant_bot.model_sandbox import ModelDialogue, load_model_settings
 from ai_consultant_bot.openrouter import OpenRouterClient
-from ai_consultant_bot.processing import generate_suggestion, run_worker
-from ai_consultant_bot.storage import initialize_database, open_database, recover_interrupted_jobs
+from ai_consultant_bot.storage import initialize_database, open_database
 
 
 async def read_payload(request: Request, limit: int) -> Any:
@@ -70,17 +62,8 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         with open_database(settings.database_path, timeout=settings.database_timeout) as connection:
             initialize_database(connection, settings)
-            with connection:
-                recover_interrupted_jobs(connection)
         logger.info("SQLite готова к работе.")
-        knowledge = KnowledgeBase(settings)
-        try:
-            await run_in_threadpool(knowledge.reload)
-        except (OSError, ValueError):
-            logger.warning(
-                "База знаний не загружена; консультации доступны без сведений о товарах."
-            )
-        app.state.knowledge = knowledge
+        app.state.v2_knowledge = await run_in_threadpool(load_knowledge, settings)
         connectors = ConnectorRegistry(
             settings,
             connector_definitions
@@ -90,21 +73,9 @@ def create_app(
         app.state.connectors = connectors
         async with OpenRouterClient(settings, transport=transport) as openrouter:
             app.state.openrouter = openrouter
-            worker = None
-            if settings.openrouter_api_key and settings.external_apis_enabled:
-                worker = asyncio.create_task(
-                    run_worker(settings, knowledge, openrouter, connectors)
-                )
-                logger.info("Обработчик консультаций запущен.")
-            else:
-                logger.warning("Обработчик консультаций выключен; задания остаются в очереди.")
             try:
                 yield
             finally:
-                if worker is not None:
-                    worker.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await worker
                 await connectors.aclose()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -122,8 +93,8 @@ def create_app(
         logger.warning("Операция API не выполнена: {}.", error)
         content: dict[str, Any] = {"error_code": error.code}
         if (
-            request.url.path in {"/admin/test-chat/reply", "/admin/test-chat/v2/reply"}
-            and isinstance(error, (OrchestrationError, V2Error))
+            request.url.path == "/admin/test-chat/reply"
+            and isinstance(error, V2Error)
             and error.usage_trace is not None
         ):
             content["usage_trace"] = error.usage_trace
@@ -148,27 +119,8 @@ def create_app(
         if (
             not isinstance(payload, dict)
             or not payload
-            or not set(payload)
-            <= {
-                "model",
-                "decision_api_model",
-                "support_model",
-                "decision_min_confidence",
-                "decision_policy",
-                "decision_clarification_policy",
-                "decision_multiple_intents_policy",
-                "knowledge_query_planner_prompt",
-                "support_system_prompt",
-                "sales_system_prompt",
-            }
-            or any(
-                (
-                    type(value) not in (int, float)
-                    if key == "decision_min_confidence"
-                    else not isinstance(value, str)
-                )
-                for key, value in payload.items()
-            )
+            or set(payload) != {"model"}
+            or not isinstance(payload["model"], str)
         ):
             raise HTTPException(400, "Invalid settings")
         try:
@@ -199,42 +151,6 @@ def create_app(
     def chats(offset: int = Query(default=0, ge=0)) -> dict[str, Any]:
         return list_chats(settings, offset)
 
-    async def test_model_settings() -> tuple[Settings, dict]:
-        test_settings = settings
-        if not settings.external_apis_enabled:
-            if settings.model_test_env_file is None:
-                raise APIError("openrouter", "external_api_disabled")
-            try:
-                model_settings = await run_in_threadpool(
-                    load_model_settings, settings.model_test_env_file
-                )
-                test_settings = replace(
-                    settings,
-                    environment="local",
-                    register_webhook=False,
-                    openrouter_api_key=model_settings.openrouter_api_key,
-                    openrouter_proxy_url=model_settings.openrouter_proxy_url,
-                )
-            except (OSError, ValueError):
-                raise HTTPException(503, "Test model configuration is unavailable") from None
-        selected = await run_in_threadpool(read_settings, settings)
-        test_settings = replace(
-            test_settings,
-            default_model=selected["model"],
-            decision_api_model=selected["decision_api_model"],
-            support_model=selected["support_model"],
-            decision_min_confidence=selected["decision_min_confidence"],
-        )
-        return test_settings, selected
-
-    @asynccontextmanager
-    async def test_model_client(request: Request, test_settings: Settings):
-        if settings.external_apis_enabled:
-            yield request.app.state.openrouter
-        else:
-            async with OpenRouterClient(test_settings, transport=transport) as client:
-                yield client
-
     @app.post("/admin/test-chat/reply", dependencies=[Depends(require_admin)])
     async def test_chat_reply(request: Request) -> dict[str, Any]:
         payload = await read_payload(request, settings.webhook_max_bytes)
@@ -246,66 +162,21 @@ def create_app(
             or len(payload["text"]) > settings.history_context_chars
         ):
             raise HTTPException(400, "Invalid test message")
-        test_settings, selected = await test_model_settings()
-        dialogue = ModelDialogue(
-            test_settings,
-            knowledge=request.app.state.knowledge.documents,
-            support_system_prompt=selected["support_system_prompt"],
-            sales_system_prompt=selected["sales_system_prompt"],
-            decision_policy=selected["decision_policy"],
-            decision_clarification_policy=selected["decision_clarification_policy"],
-            decision_multiple_intents_policy=selected["decision_multiple_intents_policy"],
-            knowledge_query_planner_prompt=selected["knowledge_query_planner_prompt"],
-        )
+        selected = await run_in_threadpool(read_settings, settings)
+        test_settings = replace(settings, default_model=selected["model"])
+        dialogue = V2Dialogue(test_settings, knowledge=request.app.state.v2_knowledge)
         try:
             dialogue.restore(payload["state"])
         except ValueError:
             raise HTTPException(400, "Invalid test dialogue state") from None
-        # This route never creates chat rows, jobs or a channel sending path.
-        diagnostics: list[RetrievalDiagnostics] = []
-        async with test_model_client(request, test_settings) as client:
-            result = await dialogue.reply_result(
-                payload["text"], client, diagnostics_sink=diagnostics.append
-            )
+        # Request-local state only: no client records, jobs or connector calls.
+        reply, trace = await dialogue.reply(payload["text"], request.app.state.openrouter)
         return {
-            "reply": result.text,
+            "reply": reply,
             "state": dialogue.state(),
             "model": selected["model"],
-            "trace": sandbox_workflow_trace(
-                result, dialogue.knowledge.documents, diagnostics[0] if diagnostics else None
-            ),
+            "trace": trace,
         }
-
-    if settings.environment in {"local", "staging"}:
-
-        @app.post("/admin/test-chat/v2/reply", dependencies=[Depends(require_admin)])
-        async def test_chat_v2_reply(request: Request) -> dict[str, Any]:
-            payload = await read_payload(request, settings.webhook_max_bytes)
-            if (
-                not isinstance(payload, dict)
-                or set(payload) != {"text", "state"}
-                or not isinstance(payload["text"], str)
-                or not payload["text"].strip()
-                or len(payload["text"]) > settings.history_context_chars
-            ):
-                raise HTTPException(400, "Invalid test message")
-            dialogue = V2Dialogue(settings)
-            try:
-                dialogue.restore(payload["state"])
-            except ValueError:
-                raise HTTPException(400, "Invalid V2 dialogue state") from None
-            test_settings, selected = await test_model_settings()
-            if not selected["model"].startswith("openai/"):
-                raise APIError("ai_core_v2", "v2_incompatible_model")
-            dialogue.settings = test_settings
-            async with test_model_client(request, test_settings) as client:
-                reply, trace = await dialogue.reply(payload["text"], client)
-            return {
-                "reply": reply,
-                "state": dialogue.state(),
-                "model": selected["model"],
-                "trace": trace,
-            }
 
     @app.get("/admin/chats/{chat_id}", dependencies=[Depends(require_admin)])
     def detail(chat_id: int, offset: int = Query(default=0, ge=0)) -> dict[str, Any]:
@@ -313,16 +184,6 @@ def create_app(
             return chat_detail(settings, chat_id, offset)
         except LookupError:
             raise HTTPException(404, "Chat not found") from None
-
-    @app.post("/admin/chats/{chat_id}/suggestion", dependencies=[Depends(require_admin)])
-    async def suggestion(chat_id: int, request: Request) -> dict[str, str]:
-        try:
-            text = await generate_suggestion(
-                settings, request.app.state.knowledge, request.app.state.openrouter, chat_id
-            )
-        except LookupError:
-            raise HTTPException(404, "Chat not found") from None
-        return {"text": text}
 
     @app.post("/admin/chats/{chat_id}/pause", dependencies=[Depends(require_admin)])
     async def pause(chat_id: int, request: Request) -> dict[str, bool]:
@@ -342,29 +203,10 @@ def create_app(
     def status() -> dict[str, Any]:
         return service_status(settings)
 
-    @app.post("/admin/knowledge/reload", dependencies=[Depends(require_admin)])
-    async def reload_knowledge(request: Request) -> dict[str, int]:
-        try:
-            count = await run_in_threadpool(request.app.state.knowledge.reload)
-        except KnowledgeLimitError as exc:
-            raise HTTPException(
-                409,
-                {
-                    "error_code": "knowledge_limit_exceeded",
-                    "message": f"{exc} Предыдущая версия базы знаний сохранена.",
-                },
-            ) from None
-        except (OSError, ValueError):
-            raise HTTPException(
-                409, "Knowledge reload failed; previous snapshot retained"
-            ) from None
-        logger.info("База знаний обновлена: документов — {}.", count)
-        return {"documents": count}
-
     @app.post("/webhooks/{connector_id}/{token}")
     async def webhook(connector_id: str, token: str, request: Request) -> dict[str, str]:
         # Passive reception stays available while disabled: preserve incoming data
-        # and late receipts. Only outbound I/O and queue processing are stopped.
+        # and late receipts. Disabled connectors cannot perform outbound I/O.
         try:
             adapter = request.app.state.connectors.client(connector_id)
             adapter.authenticate_webhook(token)
