@@ -30,6 +30,7 @@ from ai_consultant_bot.ai_core.sandbox_diagnostics import (
     RetrievalDiagnostics,
     sandbox_workflow_trace,
 )
+from ai_consultant_bot.ai_core_v2 import V2Dialogue, V2Error
 from ai_consultant_bot.api_http import APIError
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.connectors.catalog import definitions as builtin_definitions
@@ -121,8 +122,8 @@ def create_app(
         logger.warning("Операция API не выполнена: {}.", error)
         content: dict[str, Any] = {"error_code": error.code}
         if (
-            request.url.path == "/admin/test-chat/reply"
-            and isinstance(error, OrchestrationError)
+            request.url.path in {"/admin/test-chat/reply", "/admin/test-chat/v2/reply"}
+            and isinstance(error, (OrchestrationError, V2Error))
             and error.usage_trace is not None
         ):
             content["usage_trace"] = error.usage_trace
@@ -198,17 +199,7 @@ def create_app(
     def chats(offset: int = Query(default=0, ge=0)) -> dict[str, Any]:
         return list_chats(settings, offset)
 
-    @app.post("/admin/test-chat/reply", dependencies=[Depends(require_admin)])
-    async def test_chat_reply(request: Request) -> dict[str, Any]:
-        payload = await read_payload(request, settings.webhook_max_bytes)
-        if (
-            not isinstance(payload, dict)
-            or set(payload) != {"text", "state"}
-            or not isinstance(payload["text"], str)
-            or not payload["text"].strip()
-            or len(payload["text"]) > settings.history_context_chars
-        ):
-            raise HTTPException(400, "Invalid test message")
+    async def test_model_settings() -> tuple[Settings, dict]:
         test_settings = settings
         if not settings.external_apis_enabled:
             if settings.model_test_env_file is None:
@@ -234,6 +225,28 @@ def create_app(
             support_model=selected["support_model"],
             decision_min_confidence=selected["decision_min_confidence"],
         )
+        return test_settings, selected
+
+    @asynccontextmanager
+    async def test_model_client(request: Request, test_settings: Settings):
+        if settings.external_apis_enabled:
+            yield request.app.state.openrouter
+        else:
+            async with OpenRouterClient(test_settings, transport=transport) as client:
+                yield client
+
+    @app.post("/admin/test-chat/reply", dependencies=[Depends(require_admin)])
+    async def test_chat_reply(request: Request) -> dict[str, Any]:
+        payload = await read_payload(request, settings.webhook_max_bytes)
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != {"text", "state"}
+            or not isinstance(payload["text"], str)
+            or not payload["text"].strip()
+            or len(payload["text"]) > settings.history_context_chars
+        ):
+            raise HTTPException(400, "Invalid test message")
+        test_settings, selected = await test_model_settings()
         dialogue = ModelDialogue(
             test_settings,
             knowledge=request.app.state.knowledge.documents,
@@ -250,15 +263,10 @@ def create_app(
             raise HTTPException(400, "Invalid test dialogue state") from None
         # This route never creates chat rows, jobs or a channel sending path.
         diagnostics: list[RetrievalDiagnostics] = []
-        if settings.external_apis_enabled:
+        async with test_model_client(request, test_settings) as client:
             result = await dialogue.reply_result(
-                payload["text"], request.app.state.openrouter, diagnostics_sink=diagnostics.append
+                payload["text"], client, diagnostics_sink=diagnostics.append
             )
-        else:
-            async with OpenRouterClient(test_settings, transport=transport) as client:
-                result = await dialogue.reply_result(
-                    payload["text"], client, diagnostics_sink=diagnostics.append
-                )
         return {
             "reply": result.text,
             "state": dialogue.state(),
@@ -267,6 +275,37 @@ def create_app(
                 result, dialogue.knowledge.documents, diagnostics[0] if diagnostics else None
             ),
         }
+
+    if settings.environment in {"local", "staging"}:
+
+        @app.post("/admin/test-chat/v2/reply", dependencies=[Depends(require_admin)])
+        async def test_chat_v2_reply(request: Request) -> dict[str, Any]:
+            payload = await read_payload(request, settings.webhook_max_bytes)
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"text", "state"}
+                or not isinstance(payload["text"], str)
+                or not payload["text"].strip()
+                or len(payload["text"]) > settings.history_context_chars
+            ):
+                raise HTTPException(400, "Invalid test message")
+            dialogue = V2Dialogue(settings)
+            try:
+                dialogue.restore(payload["state"])
+            except ValueError:
+                raise HTTPException(400, "Invalid V2 dialogue state") from None
+            test_settings, selected = await test_model_settings()
+            if not selected["model"].startswith("openai/"):
+                raise APIError("ai_core_v2", "v2_incompatible_model")
+            dialogue.settings = test_settings
+            async with test_model_client(request, test_settings) as client:
+                reply, trace = await dialogue.reply(payload["text"], client)
+            return {
+                "reply": reply,
+                "state": dialogue.state(),
+                "model": selected["model"],
+                "trace": trace,
+            }
 
     @app.get("/admin/chats/{chat_id}", dependencies=[Depends(require_admin)])
     def detail(chat_id: int, offset: int = Query(default=0, ge=0)) -> dict[str, Any]:

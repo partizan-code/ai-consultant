@@ -24,6 +24,21 @@ class CompletionResult:
     usage: ModelUsage
 
 
+@dataclass(frozen=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments: str
+
+
+@dataclass(frozen=True)
+class ToolCompletionResult:
+    text: str | None
+    tool_calls: tuple[ToolCall, ...]
+    assistant_message: dict
+    usage: ModelUsage
+
+
 class CompletionAPIError(APIError):
     """Preserve accounting from rejected responses without retaining their content."""
 
@@ -144,3 +159,85 @@ class OpenRouterClient:
                 APIError("openrouter", "invalid_completion_response"), usage
             ) from None
         return CompletionResult(text.strip(), usage)
+
+    async def complete_tool_round(
+        self,
+        messages: list[dict],
+        *,
+        model: str,
+        tools: list[dict],
+        tool_choice: str = "auto",
+    ) -> ToolCompletionResult:
+        """One non-streaming tool round; intermediate payloads stay request-local."""
+        key = self._settings.openrouter_api_key
+        if not key or any(char.isspace() for char in key):
+            raise APIError("openrouter", "missing_or_invalid_api_key")
+        if not model.strip() or not messages:
+            raise ValueError("A model and at least one message are required")
+        try:
+            data = await request_json(
+                self._http,
+                "openrouter",
+                "POST",
+                "chat/completions",
+                headers={"Authorization": f"Bearer {key}"},
+                body={
+                    "model": model,
+                    "messages": messages,
+                    "tools": tools,
+                    "tool_choice": tool_choice,
+                    "provider": {"require_parameters": True},
+                    "max_completion_tokens": self._settings.max_completion_tokens,
+                    "stream": False,
+                    "usage": {"include": True},
+                },
+            )
+        except APIError as error:
+            raise CompletionAPIError(error, ModelUsage()) from None
+        usage = extract_model_usage(data)
+        try:
+            if not isinstance(data, dict) or "error" in data:
+                raise ValueError
+            choice = data["choices"][0]
+            message = choice["message"]
+            if message["role"] != "assistant":
+                raise ValueError
+            content = message.get("content")
+            if content is not None and not isinstance(content, str):
+                raise ValueError
+            raw_calls = message.get("tool_calls", [])
+            if not isinstance(raw_calls, list):
+                raise ValueError
+            calls = []
+            ids = set()
+            for call in raw_calls:
+                identifier, function = call["id"], call["function"]
+                if (
+                    call["type"] != "function"
+                    or not isinstance(identifier, str)
+                    or not identifier.strip()
+                    or identifier in ids
+                    or not isinstance(function["name"], str)
+                    or not function["name"].strip()
+                    or not isinstance(function["arguments"], str)
+                ):
+                    raise ValueError
+                ids.add(identifier)
+                calls.append(ToolCall(identifier, function["name"], function["arguments"]))
+            if calls:
+                if choice["finish_reason"] != "tool_calls":
+                    raise ValueError
+            elif choice["finish_reason"] != "stop" or not content or not content.strip():
+                raise ValueError
+            assistant = {"role": "assistant", "content": content}
+            if calls:
+                assistant["tool_calls"] = raw_calls
+                if "reasoning_details" in message:
+                    assistant["reasoning_details"] = message["reasoning_details"]
+        except (KeyError, IndexError, TypeError, AttributeError, ValueError):
+            raise CompletionAPIError(
+                APIError("openrouter", "invalid_tool_completion_response"), usage
+            ) from None
+        return ToolCompletionResult(
+            None if calls else content.strip(), tuple(calls), assistant, usage
+        )

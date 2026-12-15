@@ -48,7 +48,7 @@ def admin_request(
     except httpx.HTTPError:
         if path.endswith("/suggestion"):
             raise PanelError("Не удалось получить подсказку. Текст в редакторе сохранён.") from None
-        if path == "test-chat/reply":
+        if path in {"test-chat/reply", "test-chat/v2/reply"}:
             raise PanelError(
                 "Не удалось дождаться тестового ответа. Диалог не изменён; "
                 "автоматического повтора запроса нет."
@@ -72,7 +72,7 @@ def admin_request(
                     "Не удалось получить подсказку. Проверьте состояние переписки "
                     "и доступ к модели. Текст в редакторе сохранён."
                 )
-            if path == "test-chat/reply":
+            if path in {"test-chat/reply", "test-chat/v2/reply"}:
                 messages[409] = (
                     "Модель не вернула тестовый ответ. Проверьте ключ и доступ к OpenRouter."
                 )
@@ -105,10 +105,16 @@ def admin_request(
                     "Не удалось импортировать историю: Коннектор вернул неожиданный формат ответа. "
                     "Диагностика типов полей записана в лог backend."
                 )
-            if path == "test-chat/reply" and isinstance(error, dict):
+            if path in {"test-chat/reply", "test-chat/v2/reply"} and isinstance(error, dict):
                 if isinstance(error.get("usage_trace"), dict):
                     usage_trace = error["usage_trace"]
                 messages[409] = {
+                    "v2_incompatible_model": (
+                        "V2 требует модель с ID openai/. Выберите её в настройках."
+                    ),
+                    "v2_tool_limit": "V2 превысил лимит вызовов инструментов. Диалог не изменён.",
+                    "v2_deadline_exceeded": "Время выполнения V2 истекло. Диалог не изменён.",
+                    "v2_invalid_arguments": "V2 вернул неверные аргументы навыка. Диалог не изменён.",
                     "external_api_disabled": "В этом окружении тестовые запросы к модели отключены.",
                     "invalid_consultation_response": (
                         "Модель вернула ответ, не соответствующий формату консультации. "
@@ -116,7 +122,7 @@ def admin_request(
                     ),
                     "missing_or_invalid_api_key": "Задайте корректный ключ OpenRouter для backend.",
                 }.get(error.get("error_code"), messages[409])
-        if response.status_code == 503 and path == "test-chat/reply":
+        if response.status_code == 503 and path in {"test-chat/reply", "test-chat/v2/reply"}:
             messages[503] = (
                 "Тест модели недоступен: проверьте настройки backend и отдельный файл ключа."
             )

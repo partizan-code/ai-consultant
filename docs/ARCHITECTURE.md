@@ -83,6 +83,39 @@ Staging по умолчанию блокирует и тестовые запр�
 
 ## AI Core и переходный Orchestrator
 
+### Административный AI Core V2
+
+`ai_core_v2/` — отдельный текстовый диалоговый агент. Он вызывается только из
+`POST /admin/test-chat/v2/reply`, зарегистрированного в `local` / `staging` с
+`require_admin`. Запрос `{text, state}` возвращает `{reply, state, model, trace}`.
+Состояние содержит `engine="v2"`, `history`, `conversation_id`, `session_id`,
+`session_generation`. Чужой движок, неполные пары и превышение лимитов отклоняются
+до обращения к модели. История меняется только после завершённого текстового ответа.
+
+`OpenRouterClient.complete_tool_round()` использует общий HTTP-клиент, аутентификацию,
+proxy и безопасные ошибки; передаёт `tools`, `provider.require_parameters=true`
+и `max_completion_tokens`. Контракты `complete()`, `complete_with_usage()` и
+`decisions()` сохранены. Между двумя раундами только текущего запроса передаются
+assistant tool calls, неизменённые `reasoning_details` и tool results с исходными ID.
+Повторные ID, неверные аргументы (включая повторяющиеся JSON-ключи), неизвестный
+инструмент и выход за лимиты завершаются контролируемой ошибкой без автоповтора.
+
+Единственный инструмент — `load_skill(skill_id="online-communication")`.
+Ресурс задан в коде; ID не преобразуется в путь. Начальный контекст содержит только
+описание из индекса; полный пакетный `skills/online-communication/SKILL.md` читается
+после валидации всего набора вызовов. Общий расчёт расходов `model_usage.usage_trace()`
+переиспользуется V2 и диагностикой прежнего AI Core с сохранением формата и семантики.
+Trace V2 содержит только ID запроса, движок, модель, статус, разрешённые поля
+инструментов и `llm_calls` / `usage_summary`, включая неудачные попытки.
+
+Ограничения и интерфейс описаны в [панели](ADMIN_PANEL.md#режим-v2).
+Вызовы из очереди, `processing.generate_consultation()`, подсказок и CLI остаются
+на существующих фабриках. V2 не извлекает Lead, не ищет бизнес-знания и не вызывает
+коннекторы. Общий с текущим тестовым чатом выбор клиента сохраняет отдельный ключ
+и proxy staging; модель берётся из текущего `read_settings(settings)["model"]`.
+
+### Существующее ядро
+
 `ai_core/` выполняет последовательные типизированные Workflow. Для production-очереди
 и подсказок `legacy.create_orchestrator()` всегда собирает Legacy Router с одним
 специалистом. Для административного тестового чата и CLI `model-test` используется
@@ -787,6 +820,7 @@ Umnico ещё не подтверждён. Access-log backend отключён; 
 | `POST /admin/chats/{chat_id}/send-text` | Ручная отправка по указанному каналу |
 | `GET /admin/status` | Журнал обращений к API, последняя ошибка, состояние обработчика и причина отключения |
 | `POST /admin/test-chat/reply` | Тестовая консультация без записи переписки и отправки в Umnico |
+| `POST /admin/test-chat/v2/reply` | Текстовый агент V2 с `load_skill`; только local/staging, без клиентских записей и отправок |
 | `GET /admin/settings` | Модели Legacy/Decision API/Support, порог, три Decision Policy и промпты Planner/Support/Sales с defaults для старой SQLite |
 | `PUT /admin/settings` | Атомарное сохранение непустого подмножества `model`, `decision_api_model`, `decision_min_confidence`, `support_model`, `decision_policy`, `decision_clarification_policy`, `decision_multiple_intents_policy`, `knowledge_query_planner_prompt`, `support_system_prompt`, `sales_system_prompt`; ответ содержит сохранённые поля |
 | `POST /admin/knowledge/reload` | Атомарное обновление полных материалов бизнеса; ответ `{"documents": N}`, при ошибке 409 и сохранение предыдущей версии |

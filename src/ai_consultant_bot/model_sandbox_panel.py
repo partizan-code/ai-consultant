@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -11,6 +12,7 @@ from uuid import uuid4
 import streamlit as st
 from streamlit.delta_generator import DeltaGenerator
 
+from ai_consultant_bot.ai_core_v2 import empty_state as empty_v2_state
 from ai_consultant_bot.config import Settings
 from ai_consultant_bot.panel_client import PanelError, admin_request
 from ai_consultant_bot.phones import format_phone
@@ -96,6 +98,9 @@ def show_agent_work(trace: dict | None) -> None:
         if trace is None:
             st.caption("Диагностика недоступна для этого ответа.")
             return
+        if trace.get("engine") == "v2":
+            show_v2_work(trace)
+            return
         st.text("ID запроса: " + trace["request_id"])
         st.text("Маршрут: " + trace["workflow_id"])
         st.text("Итог: " + AGENT_STATUS_LABELS.get(trace["status"], trace["status"]))
@@ -173,6 +178,16 @@ def show_agent_work(trace: dict | None) -> None:
             )
 
 
+def show_v2_work(trace: dict) -> None:
+    st.text("Модель: " + trace["model"])
+    st.text("Итог: " + AGENT_STATUS_LABELS.get(trace["status"], trace["status"]))
+    for tool in trace["tools"]:
+        st.text(f"Навык: {tool['skill_id']} · {tool['status']}")
+    if not trace["tools"]:
+        st.text("Навык не загружался.")
+    show_llm_usage(trace)
+
+
 def empty_test_state() -> dict:
     return {
         "history": [],
@@ -184,17 +199,19 @@ def empty_test_state() -> dict:
     }
 
 
-def reset_test_chat() -> None:
+def reset_test_chat(engine: str = "current") -> None:
     # Change the editor/form identity too, so a previous submission cannot replay.
-    st.session_state["test_chat_revision"] = st.session_state.get("test_chat_revision", 0) + 1
-    state = empty_test_state()
-    previous = st.session_state.get("test_chat_state")
+    prefix = "test_chat_v2" if engine == "v2" else "test_chat"
+    st.session_state[f"{prefix}_revision"] = st.session_state.get(f"{prefix}_revision", 0) + 1
+    state = empty_v2_state() if engine == "v2" else empty_test_state()
+    previous = st.session_state.get(f"{prefix}_state")
     if previous is not None:
         state["conversation_id"] = previous.get("conversation_id", state["conversation_id"])
         state["session_generation"] = previous.get("session_generation", 0) + 1
-    st.session_state["test_chat_state"] = state
-    st.session_state["test_chat_messages"] = []
-    st.session_state.pop("test_chat_model", None)
+    st.session_state[f"{prefix}_state"] = state
+    st.session_state[f"{prefix}_messages"] = []
+    st.session_state[f"{prefix}_draft"] = ""
+    st.session_state.pop(f"{prefix}_model", None)
 
 
 def show_test_chat(
@@ -204,32 +221,52 @@ def show_test_chat(
     render_messages: Callable,
     create_history: Callable[[], tuple[DeltaGenerator, DeltaGenerator]],
 ) -> None:
-    if "test_chat_state" not in st.session_state:
-        reset_test_chat()
-    state = st.session_state["test_chat_state"]
-    revision = st.session_state["test_chat_revision"]
+    # Streamlit discards widgets that are not rendered. Keep drafts separately.
+    for saved_prefix in ("test_chat", "test_chat_v2"):
+        saved_revision = st.session_state.get(f"{saved_prefix}_revision")
+        editor_key = f"{saved_prefix}_text_{saved_revision}"
+        if editor_key in st.session_state:
+            st.session_state[f"{saved_prefix}_draft"] = st.session_state[editor_key]
+    mode = "Текущий"
+    if settings.environment in {"local", "staging"}:
+        mode = st.radio(
+            "Режим тестового чата", ["Текущий", "V2"], horizontal=True, key="test_chat_engine"
+        )
+    engine = "v2" if mode == "V2" else "current"
+    prefix = "test_chat_v2" if engine == "v2" else "test_chat"
+    if f"{prefix}_state" not in st.session_state:
+        reset_test_chat(engine)
+    state = deepcopy(st.session_state[f"{prefix}_state"])
+    revision = st.session_state[f"{prefix}_revision"]
+    editor_key = f"{prefix}_text_{revision}"
+    if editor_key not in st.session_state:
+        st.session_state[editor_key] = st.session_state[f"{prefix}_draft"]
     with client_card.container(border=False, key="client_card"):
-        st.subheader("Карточка клиента")
-        st.caption("Тестовый клиент")
-        for key, label in lead_labels.items():
-            with st.container(gap=2):
-                st.caption(label)
-                value = state["lead"][key]
-                st.text((format_phone(value) if key == "phone" else value) or "—")
+        if engine == "current":
+            st.subheader("Карточка клиента")
+            st.caption("Тестовый клиент")
+            for key, label in lead_labels.items():
+                with st.container(gap=2):
+                    st.caption(label)
+                    value = state["lead"][key]
+                    st.text((format_phone(value) if key == "phone" else value) or "—")
+        else:
+            st.subheader("V2 · текстовый диалог")
+            st.caption("Модель и расходы отображаются в диагностике каждого ответа.")
     with st.container(border=False, key="conversation_window"):
         with st.container(horizontal=True, vertical_alignment="center", key="conversation_header"):
             st.subheader("Тестовый чат")
-        detail = {"messages": st.session_state["test_chat_messages"]}
+        detail = {"messages": st.session_state[f"{prefix}_messages"]}
         history, pending_message = create_history()
         render_messages(settings, -1, detail, history)
         with st.container(key="reply_composer"):
-            with st.form(f"test_chat_form_{revision}"):
+            with st.form(f"{prefix}_form_{revision}"):
                 text = st.text_area(
                     "Сообщение тестового клиента",
                     label_visibility="collapsed",
                     placeholder="Введите сообщение от лица клиента… Enter — отправить, Shift+Enter — новая строка.",
                     max_chars=settings.history_context_chars,
-                    key=f"test_chat_text_{revision}",
+                    key=editor_key,
                 )
                 with st.container(
                     horizontal=True,
@@ -237,10 +274,13 @@ def show_test_chat(
                     key="test_chat_actions",
                 ):
                     submitted = st.form_submit_button(
-                        "Отправить сообщение", key=f"reply_send_test_{revision}"
+                        "Отправить сообщение", key=f"reply_send_{prefix}_{revision}"
                     )
                     st.form_submit_button(
-                        "Очистить чат", key="test_chat_reset", on_click=reset_test_chat
+                        "Очистить чат",
+                        key=f"{prefix}_reset",
+                        on_click=reset_test_chat,
+                        args=(engine,),
                     )
             if submitted:
                 if not text.strip():
@@ -278,7 +318,7 @@ def show_test_chat(
                         result = admin_request(
                             request_settings,
                             "POST",
-                            "test-chat/reply",
+                            "test-chat/v2/reply" if engine == "v2" else "test-chat/reply",
                             {"text": text, "state": state},
                         )
                 except PanelError as error:
@@ -286,10 +326,18 @@ def show_test_chat(
                     st.error(str(error))
                     if error.usage_trace is not None:
                         with st.expander("Работа агентов", expanded=False):
-                            show_llm_usage(error.usage_trace)
+                            if engine == "v2":
+                                show_v2_work(error.usage_trace)
+                            else:
+                                show_llm_usage(error.usage_trace)
                     return
                 if (
-                    st.session_state["test_chat_revision"] != revision
+                    st.session_state.get("test_chat_engine", "Текущий") != mode
+                    or st.session_state[f"{prefix}_revision"] != revision
+                    or st.session_state[f"{prefix}_state"]["session_id"] != state["session_id"]
+                    or st.session_state[f"{prefix}_state"]["session_generation"]
+                    != state["session_generation"]
+                    or result["state"].get("engine") != state.get("engine")
                     or result["state"]["session_id"] != state["session_id"]
                     or result["state"]["conversation_id"] != state["conversation_id"]
                     or result["state"]["session_generation"] != state["session_generation"]
@@ -305,12 +353,13 @@ def show_test_chat(
                         "imported": False,
                     },
                 ]
-                st.session_state["test_chat_messages"] = (
-                    st.session_state["test_chat_messages"] + additions
+                st.session_state[f"{prefix}_messages"] = (
+                    st.session_state[f"{prefix}_messages"] + additions
                 )[-settings.panel_page_size :]
-                st.session_state["test_chat_state"] = result["state"]
-                st.session_state["test_chat_model"] = result["model"]
-                st.session_state["test_chat_revision"] = revision + 1
+                st.session_state[f"{prefix}_state"] = result["state"]
+                st.session_state[f"{prefix}_model"] = result["model"]
+                st.session_state[f"{prefix}_draft"] = ""
+                st.session_state[f"{prefix}_revision"] = revision + 1
                 st.session_state["chat_scroll_revision"] = (
                     st.session_state.get("chat_scroll_revision", 0) + 1
                 )

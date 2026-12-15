@@ -1,8 +1,6 @@
 """Content-free projection of a validated workflow for the test chat."""
 
 from collections.abc import Sequence
-from dataclasses import asdict
-from math import fsum
 
 from ai_consultant_bot.ai_core.contracts import (
     ConsultationOutput,
@@ -14,7 +12,7 @@ from ai_consultant_bot.ai_core.contracts import (
 )
 from ai_consultant_bot.decisions import ChoiceAnswer, NoulAnswer
 from ai_consultant_bot.knowledge import KnowledgeDocument
-from ai_consultant_bot.model_usage import ModelUsage
+from ai_consultant_bot.model_usage import ModelUsage, usage_trace
 
 
 def _decision_usage(routing: DecisionResult) -> ModelUsage | None:
@@ -40,55 +38,16 @@ def llm_usage_trace(routing: DecisionResult | None, steps: Sequence[StepResult])
     None means no call; an empty ModelUsage means an attempted call without metadata.
     Generation IDs deduplicate projections, never synthesize identity from model/stage.
     """
-    calls = []
-    seen = set()
-
-    def add(stage: str, usage: ModelUsage | None) -> None:
-        if usage is None:
-            return
-        if usage.generation_id is not None:
-            if usage.generation_id in seen:
-                return
-            seen.add(usage.generation_id)
-        values = (usage.input_tokens, usage.output_tokens, usage.cost_usd)
-        availability = (
-            "available"
-            if all(value is not None for value in values)
-            else "partial"
-            if any(value is not None for value in values)
-            else "unavailable"
-        )
-        calls.append({"stage": stage, **asdict(usage), "usage_status": availability})
-
+    stages = []
     if routing is not None:
-        add("decision", _decision_usage(routing))
+        stages.append(("decision", _decision_usage(routing)))
     for step in steps:
         stage = "query_planner" if step.agent_id == "knowledge" else step.agent_id
         usage = step.result.usage
         if usage is None and step.result.completion_received:
             usage = ModelUsage()
-        add(stage, usage)
-    missing = [call["stage"] for call in calls if call["cost_usd"] is None]
-    known_cost = fsum(call["cost_usd"] for call in calls if call["cost_usd"] is not None)
-
-    def tokens(key: str) -> int | None:
-        return (
-            sum(call[key] for call in calls)
-            if all(call[key] is not None for call in calls)
-            else None
-        )
-
-    return {
-        "llm_calls": calls,
-        "usage_summary": {
-            "known_cost_usd": known_cost,
-            "total_cost_usd": known_cost if not missing else None,
-            "cost_complete": not missing,
-            "missing_cost_stages": missing,
-            "total_input_tokens": tokens("input_tokens"),
-            "total_output_tokens": tokens("output_tokens"),
-        },
-    }
+        stages.append((stage, usage))
+    return usage_trace(stages)
 
 
 def _decision_trace(routing: DecisionResult) -> dict:
