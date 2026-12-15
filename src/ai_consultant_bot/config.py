@@ -1,4 +1,4 @@
-"""Shared project configuration for the backend, panel and test dialogue CLI."""
+"""Shared project configuration for the backend and administrative panel."""
 
 from __future__ import annotations
 
