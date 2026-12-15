@@ -236,6 +236,11 @@ def test_errors_preserve_history_and_do_not_fall_back(tmp_path, kind):
                     assert trace["usage_summary"]["known_cost_usd"] == 0.001
                     assert not trace["usage_summary"]["cost_complete"]
                     assert trace["status"] == "failed"
+                    assert trace["error"] == {
+                        "code": "http_error",
+                        "stage": "v2_round_1",
+                        "http_status": 502,
+                    }
                 # No settings or prompts belonging to V1 are editable anymore.
                 assert (
                     await client.put(

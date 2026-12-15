@@ -64,9 +64,7 @@ def admin_request(
         }
         if response.status_code == 409:
             if path == "test-chat/reply":
-                messages[409] = (
-                    "Модель не вернула тестовый ответ. Проверьте ключ и доступ к OpenRouter."
-                )
+                messages[409] = "Не получен корректный ответ V2. Диалог не изменён."
             if path.endswith("/import-history"):
                 messages[409] = (
                     "Не удалось импортировать историю. Проверьте код ошибки в разделе «Состояние»."

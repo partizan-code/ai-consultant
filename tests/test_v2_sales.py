@@ -22,6 +22,110 @@ PHONE = "+375294911911"
 
 
 @pytest.mark.parametrize(
+    "failure,code",
+    [
+        ("empty", "empty_completion_text"),
+        ("whitespace", "empty_completion_text"),
+        ("null", "empty_completion_text"),
+        ("missing_message", "invalid_tool_completion_response"),
+        ("no_choices", "invalid_tool_completion_response"),
+        ("content_parts", "invalid_tool_completion_response"),
+        ("refusal", "completion_refused"),
+        ("provider_error", "completion_provider_error"),
+        ("choice_error", "completion_provider_error"),
+        ("error_finish", "completion_provider_error"),
+        ("length", "completion_truncated"),
+        ("filtered", "completion_filtered"),
+        ("tool", "v2_tool_limit"),
+        ("timeout", "timeout"),
+        ("unauthorized", "http_error"),
+        ("http", "http_error"),
+        ("json", "invalid_json"),
+    ],
+)
+def test_rejected_final_keeps_candidate_phone_uncommitted_and_reports_safe_cause(failure, code):
+    requests = []
+    private = "PRIVATE-DIAGNOSTIC"
+
+    def handler(request):
+        payload = json.loads(request.content)
+        requests.append(payload)
+        if "response_format" in payload:
+            return patch_response({"phone": set_value(PHONE, PHONE)})
+        if payload["tool_choice"] == "auto":
+            return response(calls=[tool_call()])
+        assert payload["tool_choice"] == "none"
+        if failure == "timeout":
+            raise httpx.ReadTimeout(private)
+        if failure in {"unauthorized", "http"}:
+            return httpx.Response(401 if failure == "unauthorized" else 502, text=private)
+        if failure == "json":
+            return httpx.Response(200, text=private)
+        if failure == "tool":
+            return response(calls=[tool_call()], number=2)
+        data = response(text=private, number=2).json()
+        choice = data["choices"][0]
+        message = choice["message"]
+        if failure in {"empty", "whitespace", "null", "content_parts"}:
+            message["content"] = {
+                "empty": "",
+                "whitespace": " \n\t ",
+                "null": None,
+                "content_parts": [{"type": "text", "text": private}],
+            }[failure]
+        elif failure == "missing_message":
+            choice.pop("message")
+        elif failure == "no_choices":
+            data["choices"] = []
+        elif failure == "refusal":
+            message["refusal"] = private
+        elif failure == "provider_error":
+            data["error"] = {"message": private, "code": 502}
+        elif failure == "choice_error":
+            choice["error"] = {"message": private, "code": 502}
+        else:
+            choice["finish_reason"] = {
+                "error_finish": "error",
+                "length": "length",
+                "filtered": "content_filter",
+            }[failure]
+        return httpx.Response(200, json=data)
+
+    async def run():
+        settings = Settings(openrouter_api_key="synthetic-secret")
+        dialogue = V2Dialogue(settings)
+        before = dialogue.state()
+        async with OpenRouterClient(settings, transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(V2Error) as caught:
+                await dialogue.reply(PHONE, client, extract_client_card=True)
+        assert len(requests) == 3 and dialogue.state() == before
+        trace = caught.value.usage_trace
+        assert caught.value.code == code and trace["status"] == "failed"
+        assert trace["error"]["code"] == code
+        assert trace["error"]["stage"] == "v2_round_2"
+        expected_http = 401 if failure == "unauthorized" else 502 if failure == "http" else None
+        if failure == "json":
+            expected_http = 200
+        assert trace["error"].get("http_status") == expected_http
+        assert trace["lead_extraction"] == {"status": "success"}
+        assert [call["stage"] for call in trace["llm_calls"]] == [
+            "lead_extraction",
+            "v2_round_1",
+            "v2_round_2",
+        ]
+        unknown = failure in {"timeout", "unauthorized", "http", "json"}
+        summary = trace["usage_summary"]
+        assert summary["cost_complete"] is not unknown
+        assert summary["known_cost_usd"] == (0.004 if unknown else 0.006)
+        assert summary["total_cost_usd"] == (None if unknown else 0.006)
+        for secret in (PHONE, private, "synthetic-secret", load_skill_text):
+            assert secret not in json.dumps(trace) + str(caught.value)
+
+    load_skill_text = registry.load_skill()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
     "old_status,old_phone,text,phone_patch,signal,expected,expected_phone",
     [
         ("active", None, PHONE, set_value(PHONE, PHONE), None, "phone_received", PHONE),
@@ -277,7 +381,7 @@ def test_failed_extraction_passes_unchanged_status_and_safe_instruction(status):
         assert context["extraction_status"] == "invalid_response"
         assert context["lead"]["name"] == "Анна"
         assert "не подтверждай фиксацию нового номера" in system
-        assert "не инициируй запрос телефона" in system
+        assert "не инициируй запроса телефона" in system
         return response()
 
     async def run():

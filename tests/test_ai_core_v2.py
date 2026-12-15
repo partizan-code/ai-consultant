@@ -303,7 +303,11 @@ def test_v2_transport_rejects_malformed_first_response_with_accounting(message, 
         dialogue = V2Dialogue(settings)
         before = dialogue.state()
         async with OpenRouterClient(settings, transport=httpx.MockTransport(handler)) as client:
-            with pytest.raises(V2Error, match="invalid_tool_completion_response") as caught:
+            expected = {
+                "length": "completion_truncated",
+                "content_filter": "completion_filtered",
+            }.get(finish, "invalid_tool_completion_response")
+            with pytest.raises(V2Error, match=expected) as caught:
                 await dialogue.reply("Вопрос", client)
         assert len(requests) == 1 and dialogue.state() == before
         assert caught.value.usage_trace["usage_summary"]["total_cost_usd"] == 0.001

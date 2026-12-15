@@ -2,10 +2,12 @@
 
 from copy import deepcopy
 
+import httpx
 import pytest
 
+from ai_consultant_bot.config import Settings
 from ai_consultant_bot.model_usage import ModelUsage, usage_trace
-from ai_consultant_bot.panel_client import PanelError
+from ai_consultant_bot.panel_client import PanelError, admin_request
 from tests.test_panel import backend as backend
 from tests.test_panel import button, panel
 
@@ -62,9 +64,17 @@ def test_single_v2_chat_history_draft_and_reset(backend, monkeypatch):
     assert after["history"] == [] and after["conversation_id"] == previous["conversation_id"]
 
 
-def test_panel_v2_error_keeps_draft_history_and_displays_usage(backend, monkeypatch):
+@pytest.mark.parametrize("code,http_status", [("empty_completion_text", None), ("http_error", 401)])
+def test_panel_v2_error_keeps_draft_history_and_displays_usage(
+    backend, monkeypatch, code, http_status
+):
+    diagnostics = trace("failed")
+    diagnostics["error"] = {"code": code, "stage": "v2_round_2"}
+    if http_status is not None:
+        diagnostics["error"]["http_status"] = http_status
+
     def fail(*args):
-        raise PanelError("Синтетическая ошибка", usage_trace=trace("failed"))
+        raise PanelError("Синтетическая ошибка", usage_trace=diagnostics)
 
     monkeypatch.setattr("ai_consultant_bot.model_sandbox_panel.admin_request", fail)
     app = panel()
@@ -72,10 +82,39 @@ def test_panel_v2_error_keeps_draft_history_and_displays_usage(backend, monkeypa
     before = deepcopy(app.session_state["test_chat_state"])
     app.text_area[0].set_value("Сохранить")
     button(app, "Отправить сообщение").click().run()
-    assert not app.exception and app.error[0].value == "Синтетическая ошибка"
+    assert not app.exception
+    assert app.error[0].value == "Не удалось отправить ответ. Попробуйте ещё раз."
     assert app.text_area[0].value == "Сохранить" and len(app.table) == 1
     assert app.session_state["test_chat_state"] == before
     assert not app.chat_message
+    texts = [item.value for item in app.text]
+    assert "Итог: Ошибка" in texts
+    assert f"Причина: {code}" in texts and "Этап: Раунд 2" in texts
+    assert "Общая стоимость: $0.01 USD" in texts
+    assert ("HTTP: 401" in texts) is (http_status == 401)
+
+
+def test_panel_client_does_not_infer_key_failure_from_missing_text():
+    diagnostics = trace("failed")
+    diagnostics["error"] = {"code": "empty_completion_text", "stage": "v2_round_2"}
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(
+            409, json={"error_code": "empty_completion_text", "usage_trace": diagnostics}
+        )
+
+    with pytest.raises(PanelError) as caught:
+        admin_request(
+            Settings(admin_token="synthetic"),
+            "POST",
+            "test-chat/reply",
+            transport=httpx.MockTransport(handler),
+        )
+    assert len(requests) == 1
+    assert caught.value.usage_trace == diagnostics
+    assert "OpenRouter" not in str(caught.value) and "ключ" not in str(caught.value)
 
 
 @pytest.mark.parametrize("with_skill", [False, True])

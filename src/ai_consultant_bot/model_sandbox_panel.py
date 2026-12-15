@@ -103,6 +103,11 @@ def show_agent_work(trace: dict | None) -> None:
 def show_v2_work(trace: dict) -> None:
     st.text("Модель: " + trace["model"])
     st.text("Итог: " + AGENT_STATUS_LABELS.get(trace["status"], trace["status"]))
+    if error := trace.get("error"):
+        st.text("Причина: " + error["code"])
+        st.text("Этап: " + LLM_STAGE_LABELS.get(error["stage"], error["stage"]))
+        if error.get("http_status") is not None:
+            st.text(f"HTTP: {error['http_status']}")
     if extraction := trace.get("lead_extraction"):
         st.text("Карточка клиента: " + EXTRACTION_STATUS_LABELS[extraction["status"]])
     for tool in trace["tools"]:
@@ -238,10 +243,12 @@ def show_test_chat(
                     pending_message.empty()
                     if not current_request():
                         return
-                    st.error(str(error))
-                    if error.usage_trace is not None:
-                        with st.expander("Работа агентов", expanded=False):
+                    st.error("Не удалось отправить ответ. Попробуйте ещё раз.")
+                    with st.expander("Работа агентов", expanded=False):
+                        if error.usage_trace is not None:
                             show_v2_work(error.usage_trace)
+                        else:
+                            st.text(str(error))
                     return
                 if (
                     not current_request()

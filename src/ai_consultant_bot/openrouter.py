@@ -171,12 +171,28 @@ class OpenRouterClient:
         except APIError as error:
             raise CompletionAPIError(error, ModelUsage()) from None
         usage = extract_model_usage(data)
+        rejection_code = "invalid_tool_completion_response"
         try:
-            if not isinstance(data, dict) or "error" in data:
+            if not isinstance(data, dict):
+                raise ValueError
+            if "error" in data:
+                rejection_code = "completion_provider_error"
                 raise ValueError
             choice = data["choices"][0]
+            finish = choice["finish_reason"]
+            if "error" in choice or finish == "error":
+                rejection_code = "completion_provider_error"
+                raise ValueError
+            if finish in ("length", "content_filter"):
+                rejection_code = (
+                    "completion_truncated" if finish == "length" else "completion_filtered"
+                )
+                raise ValueError
             message = choice["message"]
             if message["role"] != "assistant":
+                raise ValueError
+            if message.get("refusal"):
+                rejection_code = "completion_refused"
                 raise ValueError
             content = message.get("content")
             if content is not None and not isinstance(content, str):
@@ -201,19 +217,21 @@ class OpenRouterClient:
                 ids.add(identifier)
                 calls.append(ToolCall(identifier, function["name"], function["arguments"]))
             if calls:
-                if choice["finish_reason"] != "tool_calls":
+                if finish != "tool_calls":
                     raise ValueError
-            elif choice["finish_reason"] != "stop" or not content or not content.strip():
-                raise ValueError
+            else:
+                if finish != "stop":
+                    raise ValueError
+                if not content or not content.strip():
+                    rejection_code = "empty_completion_text"
+                    raise ValueError
             assistant = {"role": "assistant", "content": content}
             if calls:
                 assistant["tool_calls"] = raw_calls
                 if "reasoning_details" in message:
                     assistant["reasoning_details"] = message["reasoning_details"]
         except (KeyError, IndexError, TypeError, AttributeError, ValueError):
-            raise CompletionAPIError(
-                APIError("openrouter", "invalid_tool_completion_response"), usage
-            ) from None
+            raise CompletionAPIError(APIError("openrouter", rejection_code), usage) from None
         return ToolCompletionResult(
             None if calls else content.strip(), tuple(calls), assistant, usage
         )

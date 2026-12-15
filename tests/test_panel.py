@@ -271,7 +271,11 @@ def test_message_is_visible_before_send_request_finishes(
     assert not app.exception
     assert observed == ["test-chat/reply" if test_chat else "chats/1/send-text"]
     if failed:
-        assert app.error[0].value == "Синтетическая ошибка отправки"
+        assert app.error[0].value == (
+            "Не удалось отправить ответ. Попробуйте ещё раз."
+            if test_chat
+            else "Синтетическая ошибка отправки"
+        )
         assert app.text_area[0].value == "Сразу в ленте"
         assert [message.text[0].value for message in app.chat_message] == previous_texts
     else:
